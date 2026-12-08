@@ -1,0 +1,34 @@
+# Local configuration and data
+location.json
+secrets.h
+r2.json
+*.db
+*.db-wal
+*.db-shm
+*.db-journal
+data-archive/
+Aircraft-Noise/model/data/
+Aircraft-Noise/docs/
+Aircraft-Noise/analysis/
+.claude/
+CLAUDE.md
+.git-old-history/
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+venv/
+.env
+
+# ESP-IDF build output
+build/
+build_*/
+sdkconfig
+sdkconfig.old
+managed_components/
+dependencies.lock
+
+# OS
+.DS_Store
+sdkconfig *

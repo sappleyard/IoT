@@ -1,0 +1,5 @@
+# Installed on the Pi into announcer/.venv by setup/install.sh
+numpy
+onnxruntime    # runs the exported model, whatever its architecture
+piper-tts      # offline text to speech
+soco           # plays the clips on the Sonos
