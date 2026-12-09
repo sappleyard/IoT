@@ -26,6 +26,7 @@ import matplotlib
 
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt                      # noqa: E402
+from matplotlib.ticker import MultipleLocator        # noqa: E402
 import numpy as np                                   # noqa: E402
 
 HERE = Path(__file__).parent
@@ -153,7 +154,7 @@ def main():
             print(f"mic {mic} {name:<6} r {pearson(x, y):.2f}, rho {rho:.2f}, {len(sel)} hours")
 
     # Figure: mic FIGURE_MIC
-    fig, (ax, bx) = plt.subplots(1, 2, figsize=(7.2, 2.6), gridspec_kw={"wspace": 0.28})
+    fig, (ax, bx) = plt.subplots(1, 2, figsize=(3.5, 1.9), gridspec_kw={"wspace": 0.42})
     print(f"\nDiurnal profile, mic {FIGURE_MIC}: median hourly LAeq [IQR] on W and E days")
     for kind in ("W", "E"):
         prof = np.full((24, 3), np.nan)
@@ -164,7 +165,7 @@ def main():
             if len(v) >= 3:
                 prof[hod] = np.percentile(v, [25, 50, 75])
         n = sum(v == kind for v in classes.values())
-        label = {"W": "westerly", "E": "easterly"}[kind]
+        label = {"W": "W", "E": "E"}[kind]
         ax.fill_between(range(24), prof[:, 0], prof[:, 2], color=COLOURS[kind], alpha=0.2, lw=0,
                         step="mid")
         ax.step(range(24), prof[:, 1], where="mid", color=COLOURS[kind], lw=1.2,
@@ -174,26 +175,27 @@ def main():
               f"night 23-07 {np.median(np.r_[prof[23:, 1], prof[:7, 1]]):.1f} dB; "
               f"peak hour {int(np.nanargmax(prof[:, 1])):02d}:00 at {np.nanmax(prof[:, 1]):.1f} dB")
     ax.set_xlim(-0.5, 23.5)
-    ax.set_xticks(range(0, 24, 3), [f"{h:02d}" for h in range(0, 24, 3)])
-    ax.set_xlabel("hour of day (local)", fontsize=7)
-    ax.set_ylabel(f"hourly LAeq, mic {FIGURE_MIC} (dB(A))", fontsize=7)
-    ax.legend(fontsize=6, frameon=False, loc="upper left")
-    ax.text(0.98, 0.03, "line: median\nband: interquartile range", transform=ax.transAxes,
-            ha="right", va="bottom", fontsize=5.5, color="#555555")
+    ax.yaxis.set_major_locator(MultipleLocator(5))
+    ax.set_xticks(range(0, 24, 6), [f"{h:02d}" for h in range(0, 24, 6)])
+    ax.set_xlabel("hour of day (local)", fontsize=6)
+    ax.set_ylabel(f"hourly LAeq, mic {FIGURE_MIC} (dB(A))", fontsize=6)
+    ax.legend(fontsize=5, frameon=False, loc="upper left", handlelength=1.2)
+    ax.text(0.98, 0.03, "median and IQR", transform=ax.transAxes,
+            ha="right", va="bottom", fontsize=5, color="#555555")
 
     for name, colour in (("day", "#ff7f0e"), ("night", "#4d4d4d")):
         x, y, r = corr[FIGURE_MIC, name]
         jitter = np.random.default_rng(0).uniform(-0.3, 0.3, len(x))
         bx.scatter(x + jitter, y, s=4, alpha=0.5, color=colour, lw=0,
-                   label=f"{name} hours ({len(x)}), r = {r:.2f}")
-    bx.set_xlabel("passes in the hour", fontsize=7)
-    bx.set_ylabel(f"hourly LAeq, mic {FIGURE_MIC} (dB(A))", fontsize=7)
-    bx.legend(fontsize=6, frameon=False, loc="lower right", markerscale=2)
+                   label=f"{name}, r = {r:.2f}")
+    bx.set_xlabel("passes in the hour", fontsize=6)
+    bx.set_ylabel("")
+    bx.legend(fontsize=5, frameon=False, loc="upper left", markerscale=2, handletextpad=0.2)
     for a, tag in ((ax, "a"), (bx, "b")):
-        a.tick_params(labelsize=6)
+        a.tick_params(labelsize=5.5)
         for side in ("top", "right"):
             a.spines[side].set_visible(False)
-        a.text(-0.02, 1.04, f"({tag})", transform=a.transAxes, fontsize=7, weight="bold")
+        a.text(-0.02, 1.04, f"({tag})", transform=a.transAxes, fontsize=6.5, weight="bold")
     FIGURES.mkdir(exist_ok=True)
     fig.savefig(FIGURES / "noise_exposure.pdf", dpi=300, bbox_inches="tight")
     print(f"Wrote {FIGURES / 'noise_exposure.pdf'}")

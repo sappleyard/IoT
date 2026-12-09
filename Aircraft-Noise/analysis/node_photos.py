@@ -1,9 +1,8 @@
 #!/usr/bin/env python3
-"""Figure: a mic node (main text), (a) above (b) at IEEE single-column width, labelling the
-parts in Table VI.
+"""Figures: a mic node, labelling the parts in the bill of materials.
 
-(a) the node opened, from above
-(b) the node mounted, lid on
+node_open.pdf      the node opened, from above (main text)
+node_mounted.pdf   the node mounted, lid on (appendix)
 
 Photos in analysis/data/photos/ (open.jpg, mounted.jpg). Label positions are in each photo's
 own pixels (after the crop): (text, text xy, [points the leader lines go to]).
@@ -24,6 +23,7 @@ HERE = Path(__file__).parent
 PHOTOS = HERE / "data" / "photos"
 FIGURES = HERE / "figures"
 ACCENT = "#d62728"
+WIDTH_OPEN_IN = 2.3        # narrower than the column, to save space in the main text
 
 # photo, crop box (left, top, right, bottom) or None, labels
 PANELS = [
@@ -43,37 +43,36 @@ PANELS = [
 ]
 
 
-def main():
-    images = []
-    for name, box, _ in PANELS:
-        im = ImageOps.exif_transpose(Image.open(PHOTOS / name)).convert("RGB")
-        images.append(im.crop(box) if box else im)
-    heights = [im.height / im.width for im in images]
-    width_in = 3.5
-    fig, axes = plt.subplots(2, 1, figsize=(width_in, width_in * sum(heights) + 0.4),
-                             gridspec_kw={"height_ratios": heights, "hspace": 0.14})
-    for ax, im, (_, _, labels), tag in zip(axes, images, PANELS, "ab"):
-        ax.imshow(im)
-        ax.set_xticks([])
-        ax.set_yticks([])
-        for side in ax.spines.values():
-            side.set_color("#cccccc")
-            side.set_linewidth(0.6)
-        for text, xy_text, points in labels:
-            for k, point in enumerate(points):     # one label, a leader line to each point
-                ax.annotate(text, point, xytext=xy_text, ha="center", va="center", fontsize=6,
-                            alpha=1 if k == 0 else 0,
-                            bbox={"boxstyle": "round,pad=0.25", "fc": "white", "ec": ACCENT,
-                                  "lw": 0.6} if k == 0 else None,
-                            arrowprops={"arrowstyle": "-", "color": ACCENT, "lw": 0.8,
-                                        "shrinkA": 0, "shrinkB": 0})
-                ax.plot(*point, "o", ms=2, color=ACCENT)
-        ax.text(0, -0.015, f"({tag})", transform=ax.transAxes, fontsize=7, weight="bold",
-                va="top")
-
+def panel(name, box, labels, width_in, out):
+    """One photo with its labels, width_in wide, saved as out."""
+    im = ImageOps.exif_transpose(Image.open(PHOTOS / name)).convert("RGB")
+    im = im.crop(box) if box else im
+    fig, ax = plt.subplots(figsize=(width_in, width_in * im.height / im.width))
+    fig.subplots_adjust(0, 0, 1, 1)
+    ax.imshow(im)
+    ax.set_xticks([])
+    ax.set_yticks([])
+    for side in ax.spines.values():
+        side.set_color("#cccccc")
+        side.set_linewidth(0.6)
+    for text, xy_text, points in labels:
+        for k, point in enumerate(points):     # one label, a leader line to each point
+            ax.annotate(text, point, xytext=xy_text, ha="center", va="center", fontsize=6,
+                        alpha=1 if k == 0 else 0,
+                        bbox={"boxstyle": "round,pad=0.25", "fc": "white", "ec": ACCENT,
+                              "lw": 0.6} if k == 0 else None,
+                        arrowprops={"arrowstyle": "-", "color": ACCENT, "lw": 0.8,
+                                    "shrinkA": 0, "shrinkB": 0})
+            ax.plot(*point, "o", ms=2, color=ACCENT)
     FIGURES.mkdir(exist_ok=True)
-    fig.savefig(FIGURES / "node_photos.pdf", dpi=400, bbox_inches="tight")
-    print(f"Wrote {FIGURES / 'node_photos.pdf'}")
+    fig.savefig(FIGURES / out, dpi=400, bbox_inches="tight")
+    print(f"Wrote {FIGURES / out}")
+
+
+def main():
+    for (name, box, labels), out, width_in in zip(PANELS, ("node_open.pdf", "node_mounted.pdf"),
+                                                  (WIDTH_OPEN_IN, 3.5)):
+        panel(name, box, labels, width_in, out)
 
 
 if __name__ == "__main__":

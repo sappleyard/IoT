@@ -26,7 +26,7 @@ can't reproduce speech.
 
 Grouped by where each part runs. `collection/`, `announcer/` and `website/` run on the Pi, and
 each has its own `deploy.sh` that copies just that folder there, so training code never reaches
-the Pi. `model/` runs on the laptop only.
+the Pi. `model/` and `analysis/` run on the laptop only.
 
 ```
 collection/                 COLLECTING THE DATA (the boards and the Pi)
@@ -75,7 +75,18 @@ model/                      THE AIRCRAFT DETECTOR (laptop only)
   database.py               copies the Pi's database, with archived days merged back in
   audibility.py             how audible each aircraft is from ADS-B alone; fits the label model
   dataset.py                labelled 30 s windows from the database copy
-  train.py                  trains and compares the detectors; --cv, --export NAME
+  train.py                  trains and compares the detectors; --cv, --export NAME, --data
+dataset/                    THE PUBLISHED DATA (CC BY 4.0, no exact times or location)
+  export_dataset.py         writes data/ from the database copy and the analysis caches
+  test_privacy.py           fails if data/ could give away where the mics are
+  data/                     training windows, CV scores, hourly levels and counts, daily results
+analysis/                   THE REPORT'S FIGURES AND NUMBERS (laptop only)
+  figures.py                runs every figure script, from dataset/ or the database
+  noise_exposure.py         LAeq,16h, LAeq,8h and Lden by landing direction
+  propagation_fit.py        the per-stream propagation fit
+  forecast_backtest.py      the day-ahead backtest, refitted on past data only
+  announcer_delay.py        how early detection fires and how soon speech follows
+  *.py                      one script per figure, each with --local to replot its cache
 ```
 
 The home location, the radio keys, the archive keys and every database stay out of the
