@@ -1,21 +1,16 @@
-"""The outlook's model: which way Heathrow lands, hour by hour, and how many passes that brings.
+"""The forecast model: which way Heathrow lands hour by hour, and how many passes that brings.
 
-Passes over the house are bimodal. On westerly operations Heathrow's arrival stream comes in
-from the east over the house, heading west (track about 270), and gives about 650 passes a day;
-on easterly operations almost none of it does, and about 30 pass. So the forecast is mostly a
-forecast of runway direction, done in three parts:
+Daily passes are bimodal: about 650 on westerly days and about 30 on easterly days. So the
+forecast is mainly a forecast of landing direction, in three parts:
 
-  1. labels: each past daytime hour is west, east or unknown, from how many of its passes were
-     heading west. Night hours carry no label: there are hardly any arrivals to tell from.
-  2. a two-state Markov chain (west, east) with hourly switching chances that depend on the
-     tailwind a westerly landing would have, averaged over the next few hours: Heathrow plans
-     a change on the wind it expects, and this fits the history far better than the wind of
-     the hour itself or of the hours before. It's fitted by EM, so unlabelled night hours are
-     filled in from the hours either side, and each M-step is a small logistic regression with
-     a Gaussian prior, because three weeks of data hold only a handful of switches.
-  3. counts: the mean passes for each local hour of the day in each direction.
+  1. labels: each past daytime hour is west, east or unknown, from its westbound passes.
+  2. a two-state Markov chain whose hourly switching chance depends on the tailwind on runway
+     27 averaged over the next few hours. It is fitted by EM, so unlabelled night hours are
+     filled in, with Gaussian priors because there are only a few switches.
+  3. counts: the mean passes for each hour of the day in each direction.
 
-The simulation then runs the chain forward many times, each run on one ensemble member's wind.
+The simulation runs the chain forward many times, each run on one ensemble member's wind.
+
 """
 
 import sqlite3
@@ -26,25 +21,23 @@ import numpy as np
 
 WEST, EAST = 0, 1
 HOUR_S = 3600
-LABEL_HOURS = range(6, 22)      # local hours when westerly arrivals never stop (06:00-21:59)
+LABEL_HOURS = range(6, 22)      # local hours with steady westerly arrivals
 WEST_TRACK = (225, 315)         # headings of the westerly arrival stream
-WEST_MIN = 10                   # westbound passes in an hour that mean "west"
-EAST_MAX = 2                    # at most this many mean "east"; between is left unknown
-MIN_COVERAGE = 0.9              # fraction of an hour the logger must have run to use it
-LABEL_ERROR = 0.002             # chance a label is wrong, so one odd hour can't break the fit
+WEST_MIN = 10                   # westbound passes in an hour that mean west
+EAST_MAX = 2                    # at most this many mean east, anything between is unknown
+MIN_COVERAGE = 0.9              # share of an hour the logger must have run
+LABEL_ERROR = 0.002             # chance a label is wrong, so one odd hour cannot break the fit
 
-# Switching chance per hour: from west, sigmoid(a + b * tailwind); from east, sigmoid(a - b *
-# tailwind). The priors encode Heathrow's rule (go easterly once the tailwind on 27 passes a
-# few knots, with a preference for westerly) loosely enough for the data to move them.
+# Hourly switching chance: from west sigmoid(a + b * tailwind), from east sigmoid(a - b * tailwind).
+# The priors follow Heathrow's rule of going easterly once the tailwind passes a few knots.
 PRIOR_MEAN = {WEST: np.array([-6.0, 1.0]), EAST: np.array([-4.0, 1.0])}
 PRIOR_SD = np.array([2.0, 0.5])
 EM_ITERATIONS = 50
 LOOKAHEAD_H = 6                 # switching follows the mean tailwind over the next 6 hours
-# Prior passes per daytime hour: Heathrow lands about 40 an hour, and on easterlies its arrival
-# stream is nowhere near; worth COUNT_PRIOR_HOURS hours of data at each hour of the day.
+# Prior passes per daytime hour, worth COUNT_PRIOR_HOURS hours of data at each hour of the day.
 COUNT_PRIOR = {WEST: 40.0, EAST: 2.0}
 COUNT_PRIOR_HOURS = 2
-SETTLED = 0.95                  # a day counts as all one direction above this mean probability
+SETTLED = 0.95                  # a day counts as one direction above this mean probability
 
 
 def sigmoid(z):
@@ -60,9 +53,10 @@ def local_date(ts):
 
 
 def history(db_path, end_ts):
-    """Hourly history up to end_ts (exclusive, on an hour): passes, westbound, coverage.
-
-    Returns a dict of arrays on whole UTC hours from the logger's first full hour.
+    """Hourly history up to end_ts: passes, westbound passes and coverage.
+    
+        Returns arrays on whole UTC hours from the logger's first full hour.
+        
     """
     db = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=30)
     passes = np.array(db.execute("SELECT closest_ts, COALESCE(track_deg, -1) FROM passes "
@@ -95,14 +89,14 @@ def labels(hist):
 
 
 def transitions(params, tail):
-    """Per-hour switching chances (from west, from east), given each new hour's tailwind."""
+    """Switching chances per hour from west and from east, given the tailwind."""
     p_we = sigmoid(params[WEST][0] + params[WEST][1] * tail)
     p_ew = sigmoid(params[EAST][0] - params[EAST][1] * tail)
     return p_we, p_ew
 
 
 def emissions(label):
-    """How well each state explains each hour's label (1 for both when there's no label)."""
+    """How well each state explains each hour's label. 1 for both when there is no label."""
     e = np.ones((len(label), 2))
     for s in (WEST, EAST):
         e[label == s, s] = 1 - LABEL_ERROR
@@ -111,10 +105,10 @@ def emissions(label):
 
 
 def forward_backward(params, label, tail, start=(0.5, 0.5)):
-    """State probabilities per hour, and expected switches per step, given all the labels.
-
-    Hour t+1's state comes from hour t's through the chance set by tailwind at t+1.
-    Returns (gamma: hours x 2, xi: steps x 2 x 2, log-likelihood, filtered last-hour probs).
+    """State probabilities per hour and expected switches per step, given all the labels.
+    
+        Returns (gamma, xi, log-likelihood, filtered last-hour probabilities).
+        
     """
     n = len(label)
     p_we, p_ew = transitions(params, tail)
@@ -142,7 +136,7 @@ def forward_backward(params, label, tail, start=(0.5, 0.5)):
 
 
 def fit_logistic(x, switched, stayed, mean, sd):
-    """MAP fit of sigmoid(a + b x) to expected switch/stay counts, with a Gaussian prior."""
+    """MAP fit of sigmoid(a + b x) to expected switch and stay counts, with a Gaussian prior."""
     w = mean.copy()
     design = np.column_stack([np.ones_like(x), x])
     precision = 1 / sd ** 2
@@ -159,10 +153,10 @@ def fit_logistic(x, switched, stayed, mean, sd):
 
 def fit_chain(label, tail):
     """EM fit of the switching model.
-
-    Returns (params, cov, gamma, log-likelihood): cov is each fit's uncertainty, which is
-    large with so few switches, so the simulation draws parameters from it rather than
-    trusting the best fit.
+    
+        Returns (params, cov, gamma, log-likelihood). The simulation draws parameters using cov
+        because the fit is uncertain with so few switches.
+        
     """
     params = {s: PRIOR_MEAN[s].copy() for s in (WEST, EAST)}
     x = tail[1:]
@@ -182,12 +176,11 @@ def fit_chain(label, tail):
 
 
 def count_means(hist, gamma):
-    """Mean passes per local hour of day in each direction: array 2 x 24.
-
-    Hours are weighted by how likely each direction was, so night hours count towards the
-    direction the chain says they were in. A couple of hours' worth of prior (COUNT_PRIOR)
-    stands in until a direction has been seen at that hour, so an early forecast can't take
-    westerly counts for easterly ones.
+    """Mean passes per local hour of day in each direction, as a 2 x 24 array.
+    
+        Hours are weighted by how likely each direction was. A small prior stands in until a
+        direction has been seen at that hour.
+        
     """
     use = hist["covered"] >= MIN_COVERAGE
     hour = local_hour(hist["ts"])[use]
@@ -204,11 +197,10 @@ def count_means(hist, gamma):
 
 
 def day_spread(hist, gamma, means):
-    """How much whole days vary beyond chance, per direction: sd of log(actual / expected).
-
-    Westerly days are nearly as steady as pure chance allows; easterly days vary more (their
-    few passes are other traffic, which comes and goes with the weather). Only full days spent
-    in one direction are used, and the part chance (Poisson) explains is taken off.
+    """How much whole days vary beyond chance in each direction.
+    
+        Uses full days in one direction and removes the part Poisson chance explains.
+        
     """
     dates = local_date(hist["ts"])
     hour = local_hour(hist["ts"])
@@ -230,11 +222,10 @@ def day_spread(hist, gamma, means):
 
 def simulate(params, cov, start_probs, tails, means, spread, hours, runs, rng):
     """Many runs of the chain: passes per hour and direction per hour, both runs x hours.
-
-    tails is members x hours of tailwind; each run follows one member, chosen at random, and
-    its own draw of the switching parameters, so the spread covers the weather, Heathrow's
-    switching and how little the fit knows. Each run's days are also scaled by a random
-    factor (spread) for the day-to-day variation in traffic.
+    
+        Each run follows one random ensemble member and its own draw of the switching parameters,
+        and is scaled by a random factor for day-to-day variation.
+        
     """
     member = rng.integers(0, len(tails), runs)
     draw = {s: rng.multivariate_normal(params[s], cov[s], runs) for s in (WEST, EAST)}
@@ -270,7 +261,7 @@ def daily(hours, per_hour, observed_today=None):
 
 
 def lookahead(tail, hours=LOOKAHEAD_H):
-    """Mean of each hour's tailwind and the next hours' (fewer at the end), along the last axis."""
+    """Mean of each hour's tailwind and the next few hours' along the last axis."""
     tail = np.asarray(tail, dtype=float)
     ok = ~np.isnan(tail)
     pad = [(0, 0)] * (tail.ndim - 1) + [(1, 0)]
@@ -284,7 +275,7 @@ def lookahead(tail, hours=LOOKAHEAD_H):
 
 
 def fill(tail):
-    """Carry the last known tailwind into any gaps (the API rarely leaves one)."""
+    """Fills any gaps with the last known tailwind."""
     tail = np.array(tail, dtype=float)
     last = 0.0
     for i, v in enumerate(tail):
@@ -296,6 +287,6 @@ def fill(tail):
 
 
 def today_start(now):
-    """The Unix time of local midnight today."""
+    """Unix time of local midnight today."""
     return int(datetime.fromtimestamp(now).replace(hour=0, minute=0, second=0,
                                                    microsecond=0).timestamp())

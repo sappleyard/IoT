@@ -1,1 +1,1 @@
-"""Aircraft announcer: says which aircraft the mics just heard, on the Sonos."""
+"""Aircraft announcer: says on the Sonos which aircraft the mics just heard."""

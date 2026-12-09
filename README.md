@@ -1,8 +1,8 @@
 # IoT
 
-Home IoT projects, one per folder. Each has its own README. This repository holds all of the code.
-
 **Website:** https://sappleyard.github.io/flight-passes/
+
+**Video:** https://www.youtube.com/watch?v=810PjTzb_ow
 
 | Project | What it does |
 |---|---|

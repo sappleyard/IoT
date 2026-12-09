@@ -1,10 +1,8 @@
-"""Wind and weather at Heathrow from Open-Meteo (free, no key), as hourly arrays on UTC hours.
+"""Wind and weather at Heathrow from Open-Meteo, as hourly arrays on UTC hours.
 
-Every request is made for Heathrow's coordinates, never the house's: the house's location must
-not reach any outside service. Heathrow's wind is also what decides its runway direction.
+Every request uses Heathrow's coordinates, never the house's. Heathrow's wind is also what
+decides its landing direction. Times are Unix seconds on whole UTC hours.
 
-All times are Unix seconds on whole UTC hours (timeformat=unixtime), so clock changes never
-come into it; days are turned into local dates by the caller.
 """
 
 import json
@@ -15,15 +13,15 @@ import urllib.request
 
 import numpy as np
 
-HEATHROW = (51.4700, -0.4543)   # EGLL
-RUNWAY_DEG = 270                # runways 09/27, close enough to 270 true for a wind component
+HEATHROW = (51.4700, -0.4543)   # Heathrow
+RUNWAY_DEG = 270                # runway 27 heading
 TIMEOUT_S = 60
 RETRIES = 3
 
 FORECAST = "https://api.open-meteo.com/v1/forecast"
 ENSEMBLE = "https://ensemble-api.open-meteo.com/v1/ensemble"
 PREVIOUS = "https://previous-runs-api.open-meteo.com/v1/forecast"
-ENSEMBLE_MODEL = "ecmwf_ifs025"     # 51 members, hourly out past 10 days
+ENSEMBLE_MODEL = "ecmwf_ifs025"     # 51 members, hourly past 10 days
 ANALYSIS_MODEL = "ecmwf_ifs025"     # the same model for the past, so fit and forecast agree
 
 WMO_WORDS = {0: "Clear", 1: "Mostly clear", 2: "Partly cloudy", 3: "Cloudy", 45: "Fog",
@@ -37,7 +35,7 @@ COMPASS = ("N", "NE", "E", "SE", "S", "SW", "W", "NW")
 
 
 def get(url, **params):
-    """GET a JSON response, with a few retries: the job runs unattended once a day."""
+    """Fetches a JSON response, retrying a few times."""
     params = {"latitude": HEATHROW[0], "longitude": HEATHROW[1], "timeformat": "unixtime",
               "wind_speed_unit": "kn", **params}
     full = url + "?" + urllib.parse.urlencode(params)
@@ -52,10 +50,7 @@ def get(url, **params):
 
 
 def tailwind(speed_kt, direction_deg):
-    """Tailwind (kt) for an aircraft landing westerly on runway 27: negative is a headwind.
-
-    Heathrow lands into the wind, so a growing tailwind on 27 is what makes it go easterly.
-    """
+    """Tailwind in knots for a westerly landing on runway 27. Negative is a headwind."""
     speed = np.asarray(speed_kt, dtype=float)
     direction = np.asarray(direction_deg, dtype=float)
     return -speed * np.cos(np.radians(direction - RUNWAY_DEG))
@@ -66,11 +61,8 @@ def _array(values):
 
 
 def analysis(start_ts, end_ts):
-    """Tailwind for past hours [start, end): each hour from the model run closest to it.
-
-    Open-Meteo's previous-runs archive with no lead ("day 0") is a continuous record of the
-    latest run's first hours, so it is as near to observed wind as a model gets, and it is the
-    same model as the ensemble used for the future.
+    """Tailwind for past hours from Open-Meteo's archive of the same model's earliest forecast
+        hours, which is as close to observed wind as the model gets.
     """
     data = get(PREVIOUS, models=ANALYSIS_MODEL, hourly="wind_speed_10m,wind_direction_10m",
                start_date=time.strftime("%Y-%m-%d", time.gmtime(start_ts)),
@@ -103,16 +95,15 @@ def deterministic(days):
 
 
 def summary(speed_kmh, direction_deg, codes):
-    """A day's wind and weather in a few words, e.g. ("SW 18 km/h", "Showers").
-
-    Wind is the vector mean over the hours given (the caller passes daytime), so a day of
-    swinging light winds reads as light. Weather is the most significant WMO code of those
-    hours, as Open-Meteo's own daily code is.
+    """A day's wind and weather in a few words, such as ("SW 18 km/h", "Showers").
+    
+        Wind is the vector mean over the given hours. Weather is the most significant WMO code.
+        
     """
     ok = ~(np.isnan(speed_kmh) | np.isnan(direction_deg))
     wind = None
     if ok.any():
-        # Direction is where the wind comes from: average the vectors, then point back.
+        # Average the wind vectors, then convert back to the direction it comes from.
         u = np.mean(speed_kmh[ok] * np.sin(np.radians(direction_deg[ok])))
         v = np.mean(speed_kmh[ok] * np.cos(np.radians(direction_deg[ok])))
         mean_dir = math.degrees(math.atan2(u, v)) % 360

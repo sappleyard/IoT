@@ -1,13 +1,10 @@
-// The Forecast page: the next 10 days, filled from data/outlook.json where it has them. The
-// forecast job only has to write that file, as the website README describes. Past days pair
-// outlook.json's history (each day's forecast from the day before) with the passes that
-// happened, counted from data/passes.json.
+// The Forecast page. Shows the next 10 days from data/outlook.json, and scores each past
+// day's forecast against the passes counted in data/passes.json.
 
 const DAYS = 10;
-const FULL_DAY_HOURS = 23.5;     // as on the Heard page: less logging than this isn't scored
+const FULL_DAY_HOURS = 23.5;     // days with less logging are not scored
 const PAST_SHOWN = 10;           // past days listed before "Show all"
-const CORRECT = 75;              // a day is correct at this accuracy (%) or better (the one
-                                 // place it's set: the page's text is filled from it)
+const CORRECT = 75;              // a day is correct at this accuracy (%) or better
 const KINDS = { west: "Westerly", east: "Easterly", switch: "Runway change" };
 
 function isoDate(d) {
@@ -47,7 +44,7 @@ function draw(forecast) {
 const shortDay = (d) => new Date(d + "T12:00:00Z").toLocaleDateString("en-GB",
   { timeZone: "UTC", weekday: "short", day: "numeric", month: "short" });
 
-// Accuracy (%): the smaller count as a share of the larger, 100 when both are 0.
+// Accuracy (%) is the smaller count as a share of the larger.
 const accuracy = (expected, actual) =>
   Math.round(100 * (Math.min(expected, actual) / Math.max(expected, actual, 1)));
 
@@ -56,7 +53,7 @@ async function getJSON(url) {
     const response = await fetch(url, { cache: "no-cache" });
     if (response.ok) return await response.json();
   } catch (e) {
-    // missing: the caller's default stands
+    // missing file, the caller uses its default
   }
   return null;
 }
@@ -88,7 +85,7 @@ function drawPast(history, passes) {
     return row;
   }));
 
-  // The latest PAST_SHOWN days, the rest behind a button (the averages use every day)
+  // Shows the latest days and hides the rest behind a button. Averages use every day.
   const rows = [...document.getElementById("past-rows").children];
   const more = document.getElementById("past-more");
   more.hidden = rows.length <= PAST_SHOWN;
@@ -107,8 +104,8 @@ function drawPast(history, passes) {
       `${correct} of ${scored.length} days at least ${CORRECT}% accurate`],
     ["Average accuracy", `${mean}%`, `how close it was, averaged over ${scored.length} days`],
   ];
-  // Accuracy to confidence ratio (%), averaged over the days that had a confidence: 100% means
-  // the forecast was as accurate as it claimed, below overconfident, above underconfident.
+  // Accuracy to confidence ratio (%), averaged over past days. 100% means the forecast was
+  // as accurate as it claimed. Below means overconfident and above means underconfident.
   const rated = scored.filter((h) => h.confidence > 0);
   if (rated.length) {
     const ratio = rated.reduce((sum, h) => sum + h.accuracy / h.confidence, 0) / rated.length;

@@ -1,11 +1,10 @@
-// The Heard page: everything is drawn in the browser from data/passes.json (see export.py).
-// A row is [date, time, callsign, airline, origin, destination, aircraft, type, heard], heard
-// being 1 (the microphones heard it), 0 (they didn't) or null (before they were listening).
-// The page is about heard flights: they're what's counted and listed, unless "Heard only" is off.
+// The Heard page, drawn in the browser from data/passes.json.
+// A row is [date, time, callsign, airline, origin, destination, aircraft, type, heard].
+// heard is 1 if the mics heard it, 0 if not, and null before the mics were listening.
 
 const PAGE_SIZE = 100;
 const DAYS_SHOWN = 10;          // days in the daily totals before "Show all"
-const FULL_DAY_HOURS = 23.5;     // a day with less logging than this is marked as partial
+const FULL_DAY_HOURS = 23.5;     // days with less logging are marked partial
 const COLUMNS = [                // heading, sort key
   ["Date", (r) => r[0] + r[1]],
   ["Hour", (r) => r[1]],
@@ -43,7 +42,7 @@ function tally(rows, keyOf) {
 
 function drawStats(rows, days, counts, listened) {
   const heardRows = rows.filter(heard);
-  // full days: logged all day, with the microphones listening from its start
+  // full days, logged all day with the mics listening
   const full = days.filter(([d, hours]) => hours >= FULL_DAY_HOURS && listened.has(d)
     && d > [...listened][0]);
   const fullTotal = full.reduce((sum, [d]) => sum + (counts.get(d) || 0), 0);
@@ -68,7 +67,7 @@ function drawStats(rows, days, counts, listened) {
 function drawDays(rows, days, counts, listened) {
   const helis = new Map(tally(rows.filter((r) => heard(r) && r[7] === "Helicopter"), (r) => r[0]));
   const passes = new Map(tally(rows, (r) => r[0]));
-  // the first day is left out when partial: it's only the hours after collection started
+  // leaves out the first day if it is partial
   const shown = days.filter(([, hours], i) => i > 0 || hours >= FULL_DAY_HOURS);
   $("days").replaceChildren(...shown.reverse().map(([d, hours]) => {
     const n = counts.get(d) || 0;
@@ -90,7 +89,7 @@ function drawDays(rows, days, counts, listened) {
     link.addEventListener("click", (e) => { e.preventDefault(); e.stopPropagation(); chooseDay(d); $("flights").scrollIntoView(); });
     return row;
   }));
-  // The latest DAYS_SHOWN days, the rest behind a button
+  // Shows the latest days and hides the rest behind a button
   const rowsShown = [...$("days").children];
   const more = $("days-more");
   more.hidden = rowsShown.length <= DAYS_SHOWN;
@@ -109,8 +108,8 @@ function drawTop(id, entries) {
       el("td", { className: "num", textContent: number(n) }))));
 }
 
-// Highlights: [{date, flights}], oldest first, a flight being
-// [hour, callsign, airline, origin, destination, aircraft, why]. The arrows step through days.
+// Daily highlights, oldest first. Each flight is [hour, callsign, airline, origin,
+// destination, aircraft, why]. The arrows step through the days.
 const highlightState = { days: [], at: 0 };
 
 function drawHighlights() {
@@ -139,7 +138,7 @@ function startHighlights(days) {
   $("highlights").hidden = false;
 }
 
-// --- The flight table -----------------------------------------------------------------------
+// The flight table
 
 const state = { rows: [], shown: [], page: 0, sortBy: 0, descending: true };
 
@@ -164,7 +163,7 @@ function applyFilters() {
   const sign = state.descending ? -1 : 1;
   state.shown.sort((a, b) => {
     const [x, y] = [key(a), key(b)];
-    if (!x !== !y) return x ? -1 : 1;    // blanks last, whichever way it's sorted
+    if (!x !== !y) return x ? -1 : 1;    // blanks always go last
     return sign * x.localeCompare(y) || b[0].localeCompare(a[0]) || b[1].localeCompare(a[1]);
   });
   state.page = 0;

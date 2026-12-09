@@ -1,4 +1,4 @@
-"""The SQLite database both services write to (WAL mode, so reading it never blocks them)."""
+"""The SQLite database both services write to. WAL mode means reads never block writes."""
 
 import sqlite3
 

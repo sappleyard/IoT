@@ -1,43 +1,23 @@
-"""Train the aircraft classifier on the windows from dataset.py, and compare it with baselines.
+"""Trains the aircraft detector on the windows from dataset.py and compares it with baselines.
 
-    python3 model/train.py              # one split: 1 fold of 7 for test, 1 for validation
-    python3 model/train.py --cv         # every fold is the test fold once: mean +- spread
+    python3 model/train.py              # one split: one fold for test, one for validation
+    python3 model/train.py --cv         # each fold is the test fold once
     python3 model/train.py --export     # train, then export the CNN for the announcer
-                                        # (as cnn-YYYY-MM-DD; --export NAME to name it)
 
-Needs torch, numpy and scikit-learn (Mac venv). Writes model/data/model.pt and results.txt
-(results_cv.txt for --cv). --export also writes announcer/models/NAME.onnx and NAME.json: the
-CNN with its channel scaling built in, and the threshold, feature settings and test scores. Set
-MODEL = "NAME" in announcer/aircraft_announcer/config.py and run announcer/deploy.sh to use it.
+Needs torch, numpy and scikit-learn. --export writes announcer/models/NAME.onnx and NAME.json,
+holding the CNN with its scaling built in, the threshold, the feature settings and test scores.
 
-The time line is cut into fixed CHUNK_MIN-minute chunks, and whole chunks go to training,
-validation or test, never single seconds: neighbouring seconds are almost the same (strong
-autocorrelation), so a random split would put near-copies of the test windows into training and
-make every score look better than it is. Both mics' windows from the same chunk go together
-(they hear the same aircraft).
-
-Chunks are dealt out by kind, so every set gets loud and quiet times alike: each chunk is
-  busy   (BUSY_PASSES or more audible passes; westerly arrivals overhead every ~90 s),
-  some   (1 to BUSY_PASSES - 1), or
-  quiet  (none: easterly days, nights, gaps between passes),
-and day (07:00-23:00) or night. Within each of those six kinds the chunks are shuffled and dealt
-into FOLDS folds in turn, so each fold holds about 1/FOLDS of every kind. The plain run tests on
-one fold and validates on another, training on the rest; --cv makes every fold the test fold once.
-
-A window also sees the time just before it (its WINDOW_S seconds plus the background minutes
-before those), which can reach back into the previous chunk. Where that chunk went to a different
-set, windows in the first GUARD_S seconds of the chunk are dropped, so no input is shared between
-sets. 15-minute chunks are about the shortest worth using: the guard is 4.5 minutes, so 5-minute
-chunks would lose most of their windows.
-
-Neighbouring chunks share the weather and Heathrow's runway mode, so these scores answer "how
-well does it work on other moments of the weeks it has seen". A model meant for new weeks should
-also be checked on later data it has never seen.
+The data is cut into CHUNK_MIN-minute chunks, and whole chunks go to training, validation or
+test. Neighbouring seconds are nearly identical, so a random split would inflate every score.
+Chunks are grouped by traffic (busy, some or quiet) and by day or night, then dealt into FOLDS
+folds so each fold holds a share of every kind. Windows at the start of a chunk whose input
+reaches into a chunk from another set are dropped.
 
 Three detectors, all tuned on the validation fold and scored on the test fold:
-  threshold  the simple rule: LAmax rose at least T dB above the background in the last 10 s
-  boosting   gradient-boosted trees on 36 summary numbers per window (scikit-learn)
-  cnn        a small 1D convolutional network on the whole 9 x 30 window (PyTorch)
+  threshold  LAmax rose at least T dB above the background in the last 10 s
+  boosting   gradient-boosted trees on 36 summary numbers per window
+  cnn        a small 1D convolutional network on the whole 9 x 30 window
+
 """
 
 import argparse
@@ -57,26 +37,25 @@ EXPORT_DIR = find_sibling("announcer", "aircraft_announcer") / "models"
 DATA = HERE / "data" / "windows.npz"
 MODEL = HERE / "data" / "model.pt"
 RESULTS = HERE / "data" / "results.txt"
-DISTANCE_BINS = [(0, 1), (1, 2), (2, 5), (5, 20)]   # km, slant at closest approach
+DISTANCE_BINS = [(0, 1), (1, 2), (2, 5), (5, 20)]   # slant distance at closest approach, km
 
 CHUNK_MIN = 15     # minutes per chunk
-FOLDS = 7          # chunks dealt into 7 folds: ~14% test, ~14% validation, ~71% training
-BUSY_PASSES = 4    # a chunk with 4+ audible passes is busy
-SEED = 0           # which random dealing of chunks into folds
+FOLDS = 7          # number of folds
+BUSY_PASSES = 4    # a chunk with this many audible passes is busy
+SEED = 0           # random seed for dealing chunks into folds
 EPOCHS = 15
-HELI_WEIGHT = 4.0  # helicopter windows' training loss counts 4x (they're ~3% of passes)
+HELI_WEIGHT = 4.0  # helicopter windows count this many times in the training loss
 KINDS = ["quiet", "some", "busy"]
 
 
-# --- The CNN ------------------------------------------------------------------------------
+# The CNN
 
 class AircraftCNN(nn.Module):
-    """9 channels x WINDOW_S seconds -> one logit (aircraft or not).
-
-    Each channel gets its first difference (dB change per second) alongside it, so the network
-    sees both how high each band is above the background and how fast it's rising. Three
-    convolutions with growing dilation look at 5, 13 and 29 s spans; pooling the whole window
-    (mean and max) makes the answer independent of exactly where in the window the plane is.
+    """9 channels x WINDOW_S seconds in, one logit out.
+    
+        Each channel is paired with its change per second. Three dilated convolutions cover 5, 13
+        and 29 s, and mean and max pooling make the output independent of where the aircraft falls.
+        
     """
 
     def __init__(self, channels=9, width=32, dropout=0.2):
@@ -89,15 +68,16 @@ class AircraftCNN(nn.Module):
         self.head = nn.Sequential(nn.Dropout(dropout), nn.Linear(2 * width, 1))
 
     def forward(self, x):
-        # torch.diff(x, prepend=x[:, :, :1]) written out, since ONNX has no diff operator
+        # first difference written out, as ONNX has no diff operator
         dx = x - torch.cat([x[:, :, :1], x[:, :, :-1]], dim=2)
         h = self.net(torch.cat([x, dx], dim=1))
         return self.head(torch.cat([h.mean(dim=2), h.amax(dim=2)], dim=1)).squeeze(1)
 
 
 def train_cnn(x_tr, y_tr, x_va, y_va, epochs, seed=0, w_tr=None):
-    """Train with class-balanced loss, each training window's loss times w_tr (default 1);
-    keep the epoch with the best (unweighted) validation loss."""
+    """Trains with a class-balanced loss, each window weighted by w_tr.
+        Keeps the epoch with the best validation loss.
+    """
     torch.manual_seed(seed)
     model = AircraftCNN(channels=x_tr.shape[1])
     pos_weight = torch.tensor((y_tr == 0).sum() / max((y_tr == 1).sum(), 1), dtype=torch.float32)
@@ -132,33 +112,33 @@ def cnn_scores(model, x):
         return torch.sigmoid(model(torch.from_numpy(x))).numpy()
 
 
-# --- Baselines ------------------------------------------------------------------------------
+# Baselines
 
 def threshold_scores(x):
-    """The simple rule's score: how far LAmax (channel 1) rose above background in the last 10 s."""
+    """The threshold rule's score: how far LAmax rose above background in the last 10 s."""
     return x[:, 1, -10:].max(axis=1)
 
 
 def summary_features(x):
-    """36 numbers per window: per channel, the peak and mean of the last 15 s, the rise from the
-    window's first 10 s to that peak, and the spread over the whole window."""
+    """36 numbers per window: for each channel the peak and mean of the last 15 s, the rise
+        to that peak and the spread over the whole window.
+    """
     last = x[:, :, -15:]
     return np.concatenate([last.max(2), last.mean(2), last.max(2) - x[:, :, :10].mean(2),
                            x.std(2)], axis=1)
 
 
-# --- Chunks ---------------------------------------------------------------------------------
+# Chunks
 
 def make_chunks(d, chunk_s):
-    """Each window's chunk (index into the returned chunk start times), and each chunk's kind:
-    0-2 = quiet/some/busy (audible passes, counting each pass once across both mics) + 3 at night."""
+    """Each window's chunk, and each chunk's kind: 0 to 2 for quiet, some or busy, plus 3 at night."""
     starts, chunk = np.unique(d["t"] // chunk_s * chunk_s, return_inverse=True)
     pos = d["y"] == 1
     pairs = np.unique(np.column_stack([chunk[pos], d["pass_id"][pos]]), axis=0)
     passes = np.bincount(pairs[:, 0], minlength=len(starts))
     busyness = np.digitize(passes, [1, BUSY_PASSES])
     hour = np.zeros(len(starts), int)
-    hour[chunk] = d["hour"]     # chunks are whole-hour aligned, so one hour per chunk
+    hour[chunk] = d["hour"]     # chunks are aligned to whole hours
     night = (hour < 7) | (hour >= 23)
     return starts, chunk, busyness + 3 * night
 
@@ -168,8 +148,7 @@ def kind_name(k):
 
 
 def deal_folds(kinds, folds, rng):
-    """Shuffle the chunks of each kind and deal them into folds in turn (from a random fold, so
-    the leftovers don't always land in fold 0)."""
+    """Shuffles the chunks of each kind and deals them into folds in turn."""
     fold = np.zeros(len(kinds), int)
     for k in np.unique(kinds):
         idx = rng.permutation(np.flatnonzero(kinds == k))
@@ -178,10 +157,11 @@ def deal_folds(kinds, folds, rng):
 
 
 def split(d, starts, chunk_s, fold, test_fold, val_fold, guard_s, use):
-    """Boolean masks (train, validation, test) over the windows, with the guards applied, and
-    the windows the guards dropped."""
+    """Masks for training, validation and test windows with the guards applied, and the windows
+        the guards dropped.
+    """
     role = np.where(fold == test_fold, 2, np.where(fold == val_fold, 1, 0))
-    # The role of the chunk just before each chunk (-1: no windows there, so nothing to share).
+    # The set of the chunk before each chunk, or -1 if it has no windows.
     before = np.minimum(np.searchsorted(starts, starts - chunk_s), len(starts) - 1)
     role_before = np.where(starts[before] == starts - chunk_s, role[before], -1)
     chunk = d["chunk"]
@@ -191,10 +171,10 @@ def split(d, starts, chunk_s, fold, test_fold, val_fold, guard_s, use):
     return keep & (w_role == 0), keep & (w_role == 1), keep & (w_role == 2), guarded & use
 
 
-# --- Evaluation ------------------------------------------------------------------------------
+# Evaluation
 
 def best_threshold(scores, y):
-    """The threshold that maximises F1 (chosen on validation, applied unchanged to test)."""
+    """The threshold that maximises F1 on validation, applied unchanged to test."""
     candidates = np.unique(np.quantile(scores, np.linspace(0, 1, 201)))
     f1 = [f1_score(scores >= c, y) for c in candidates]
     return candidates[int(np.argmax(f1))]
@@ -206,7 +186,7 @@ def f1_score(pred, y):
 
 
 def report(name, pred, d, s, say):
-    """Per-second and per-pass scores on the test windows s (a boolean mask over d)."""
+    """Per-second and per-pass scores on the test windows."""
     y = d["y"][s]
     p = pred
     tp, fp = (p & (y == 1)).sum(), (p & (y == 0)).sum()
@@ -218,7 +198,7 @@ def report(name, pred, d, s, say):
         f"false alarms {100 * false_alarm:.2f}% of quiet seconds "
         f"(~{false_alarm * 3600:.0f} s per quiet hour)")
 
-    # Per pass: was each (mic, pass) detected in any of its windows?
+    # Per pass: was each mic and pass detected in any of its windows?
     pos = y == 1
     keys = d["mic"][s][pos].astype(np.int64) * 10**7 + d["pass_id"][s][pos]
     uniq, inv = np.unique(keys, return_inverse=True)
@@ -241,7 +221,7 @@ def report(name, pred, d, s, say):
             tp_m = (p[mm] & (y[mm] == 1)).sum()
             say(f"{'':<10} mic {mic}: precision {tp_m / max(p[mm].sum(), 1):.2f}, "
                 f"recall {tp_m / max((y[mm] == 1).sum(), 1):.2f}")
-    # By kind of chunk: does it work in loud and quiet times alike?
+    # By kind of chunk, to check it works in loud and quiet times alike
     parts = []
     for k in np.unique(d["kind"][s]):
         kk = d["kind"][s] == k
@@ -264,10 +244,10 @@ def describe_sets(d, sets, guarded, say):
 
 
 def run(d, tr, va, te, say, seed=SEED, heli_weight=HELI_WEIGHT, epochs=EPOCHS):
-    """Train the three detectors on tr, choose thresholds on va, report on te.
-    Helicopter windows' training loss counts heli_weight times.
-    Returns (cnn model, scale, cnn threshold, summary numbers for the test fold)."""
-    # Scale each channel by its spread in the training data (the values are dB above background).
+    """Trains the three detectors, chooses thresholds on validation and reports on test.
+        Returns (cnn model, scale, cnn threshold, summary numbers for the test fold).
+    """
+    # Scale each channel by its spread in the training data.
     x, y = d["x"], d["y"]
     w_tr = np.where((d["heli"][tr] == 1) & (y[tr] == 1), heli_weight, 1.0)
     scale = x[tr].std(axis=(0, 2), keepdims=True)[0] + 1e-6
@@ -299,7 +279,7 @@ def run(d, tr, va, te, say, seed=SEED, heli_weight=HELI_WEIGHT, epochs=EPOCHS):
 
 
 def summarise(score, thr, d, s):
-    """AUC (all, daytime), recall and false-alarm rates (day, night) on the windows s."""
+    """AUC, recall and false alarm rates by day and night on the given windows."""
     y, hour = d["y"][s], d["hour"][s]
     day = (hour >= 7) & (hour < 23)
     pred = score >= thr
@@ -336,8 +316,7 @@ class Exported(nn.Module):
 
 
 def export(name, model, scale, threshold, scores, d, tr):
-    """Write announcer/models/NAME.onnx and NAME.json, and check the ONNX file gives the same
-    probabilities as PyTorch."""
+    """Writes announcer/models/NAME.onnx and NAME.json, and checks ONNX matches PyTorch."""
     import json
 
     EXPORT_DIR.mkdir(exist_ok=True)
@@ -372,7 +351,7 @@ def export(name, model, scale, threshold, scores, d, tr):
                        "to": time.strftime("%Y-%m-%d", time.localtime(t.max())),
                        "windows": int(tr.sum()), "heli_weight": HELI_WEIGHT,
                        "chunk_min": CHUNK_MIN, "folds": FOLDS, "seed": SEED},
-        # Scores on the test fold (chunks never seen in training or threshold tuning).
+        # Scores on the test fold.
         "scores": {"auc": round(float(scores["auc"]), 3), "recall": round(float(scores["recall"]), 3),
                    "false alarms by day": f"{100 * scores['fa_day']:.1f}%",
                    "false alarms at night": f"{100 * scores['fa_night']:.1f}%",
@@ -396,8 +375,7 @@ def main():
 
     d = dict(np.load(DATA))
     use = np.ones(len(d["y"]), bool)
-    # The earliest second a window's input reaches back to: its own seconds, then the whole
-    # background minutes before the minute it starts in.
+    # The earliest second a window's input reaches back to, including the background minutes.
     guard_s = d["x"].shape[2] + 60 * (BG_MINUTES + 1)
     chunk_s = 60 * CHUNK_MIN
     starts, d["chunk"], kinds = make_chunks(d, chunk_s)

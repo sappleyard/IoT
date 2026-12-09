@@ -1,12 +1,6 @@
 #!/usr/bin/env bash
-# Set up the Pi for Aircraft-Noise (safe to re-run). Run on the Pi after deploy.sh:
-#
-#   sudo bash ~/aircraft-noise/setup/install.sh
-#
-# 1. Sets readsb's receiver location from location.json (the same file the logger reads).
-# 2. Installs pyserial and lets your user open the bridge's serial port.
-# 3. Keeps system logs across reboots, so problems can be traced afterwards.
-# 4. Installs and (re)starts the adsb-logger and bridge-link services.
+# Installs the collection services on the Pi. Safe to run again.
+# Sets the receiver location, allows serial port access, keeps logs and starts the services.
 set -euo pipefail
 
 if [[ $EUID -ne 0 ]]; then
@@ -23,14 +17,13 @@ readsb-set-location $loc
 apt-get install -y python3-serial sqlite3
 usermod -aG dialout "$user"
 
-# Raspberry Pi OS keeps logs in memory only (40-rpi-volatile-storage.conf); override that,
-# capped at 100 MB so SD-card wear stays small.
+# Keeps system logs on disk, capped at 100 MB.
 mkdir -p /var/log/journal /etc/systemd/journald.conf.d
 printf '[Journal]\nStorage=persistent\nSystemMaxUse=100M\n' \
   > /etc/systemd/journald.conf.d/50-aircraft-noise.conf
 systemd-tmpfiles --create --prefix /var/log/journal
 systemctl restart systemd-journald
-journalctl --flush   # start writing to disk now, not only after the next boot
+journalctl --flush   # start writing to disk now
 
 for unit in adsb-logger bridge-link; do
   sed -e "s|@USER@|$user|g" -e "s|@PI_DIR@|$pi_dir|g" \

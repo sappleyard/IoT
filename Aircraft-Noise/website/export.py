@@ -1,17 +1,16 @@
 #!/usr/bin/env python3
-"""Write passes.json, the data behind the public site, from the databases on the Pi.
+"""Writes passes.json, the data behind the public site.
 
-This is the only thing that decides what leaves the house, so it writes a fixed list of fields
-and nothing else. Left out on purpose, because each could help locate the house from public
-ADS-B history: distances, altitudes, speeds, headings, positions and exact times.
-  - times are floored to the hour, and rows within an hour are sorted by callsign, not time
-  - only complete days are written (nothing from today)
-Each pass is marked heard (1) if the announcer heard that aircraft during it, 0 if not, and
-null before the announcer started logging (then nobody was listening).
-Highlights are the most unusual flights the mics heard on each complete day, scored by the
-announcer's uniqueness model (uniqueness.py) against the heard flights before each one.
+This decides what leaves the house, so it writes a fixed list of fields only. Distances,
+altitudes, speeds, headings, positions and exact times are left out on purpose, as they could
+help locate the house. Times are rounded down to the hour, rows within an hour are sorted by
+callsign, and only complete days are written.
+
+Each pass is marked heard (1) or not (0), or null before the announcer started logging.
+Highlights are each day's most unusual heard flights, scored with uniqueness.py.
 
     export.py OUT.json
+
 """
 
 import bisect
@@ -31,11 +30,11 @@ from aircraft_announcer.uniqueness import Uniqueness                 # noqa: E40
 from aircraft_announcer.config import ANNOUNCER_DB, NOISE_DB         # noqa: E402
 
 TIME_STEP_S = 3600       # published times are to the hour
-LOOKUP_PAUSE_S = 0.5     # between network requests: adsbdb is a free service
-HIGHLIGHTS = 8           # at most this many rare flights (and every ALWAYS_UNIQUE one after)
-HIGHLIGHT_PERCENTILE = 90    # beyond the announced few, flights at least this unusual
-HEARD_BEFORE_S = 60     # a heard row counts for a pass from this long before it starts...
-HEARD_AFTER_S = 120     # ...to this long after it ends (the sound arrives slant / 343 s late)
+LOOKUP_PAUSE_S = 0.5     # pause between requests to adsbdb
+HIGHLIGHTS = 8           # at most this many rare flights a day, plus every ALWAYS_UNIQUE one
+HIGHLIGHT_PERCENTILE = 90    # flights at least this unusual can also be highlights
+HEARD_BEFORE_S = 60     # a heard row counts for a pass from this long before it starts
+HEARD_AFTER_S = 120     # to this long after it ends, as the sound arrives late
 KINDS = {"A1": "Light", "A2": "Small", "A3": "Large", "A4": "Large", "A5": "Heavy",
          "A7": "Helicopter"}
 
@@ -51,7 +50,7 @@ flights.fetch = polite_fetch
 
 
 def covered_hours(spans, day):
-    """Hours of day that the logger was running."""
+    """Hours of each day the logger was running."""
     start = datetime.combine(day, datetime.min.time()).timestamp()
     end = datetime.combine(day + timedelta(days=1), datetime.min.time()).timestamp()
     return sum(max(0, min(b, end) - max(a, start)) for a, b in spans) / 3600
@@ -61,9 +60,7 @@ NUMBERS = "zero one two three four five six seven eight nine ten eleven twelve".
 
 
 def label(phrase):
-    """The site's short label for an announcer lead-in: 'First time heard:' -> 'First recorded',
-    'A rare visitor:' -> 'Rare', 'The first Boeing 747 in two weeks:' -> 'First in 2 weeks'.
-    Anything else (G.O.A.T.) is shown as it is."""
+    """The site's short label for an announcer lead-in, such as 'First recorded' or 'Rare'."""
     phrase = phrase.rstrip(":")
     if phrase == "First time heard":
         return "First recorded"
@@ -78,7 +75,7 @@ def label(phrase):
 
 
 def heard_times():
-    """{hex: sorted heard times} from the announcer's log, and when it started (None: no log)."""
+    """Heard times for each aircraft from the announcer's log, and when the log started."""
     try:
         db = sqlite3.connect(f"file:{ANNOUNCER_DB}?mode=ro", uri=True, timeout=30)
         rows = db.execute("SELECT lower(hex), ts FROM heard ORDER BY ts").fetchall()
@@ -99,10 +96,9 @@ def was_heard(times, hex_, first, last):
 
 
 def highlights(before):
-    """Each complete day's most unusual heard flights, most unusual first: [{date, flights}]
-    with each flight [hour, callsign, airline, origin, destination, aircraft, why], for days
-    before `before` (a date). Every heard flight is scored in time order against the ones
-    before it, as the announcer scores it live."""
+    """Each complete day's most unusual heard flights. Each flight is scored in time order
+        against the ones before it, as the announcer does live.
+    """
     db = sqlite3.connect(f"file:{ANNOUNCER_DB}?mode=ro", uri=True, timeout=30)
     db.row_factory = sqlite3.Row
     rows = db.execute("SELECT ts, callsign, airline, origin, destination, aircraft_model, "
@@ -117,7 +113,7 @@ def highlights(before):
         callsign = (row["callsign"] or "").strip()
         when = datetime.fromtimestamp(row["ts"] - row["ts"] % TIME_STEP_S)
         picked, seen = days.setdefault(when.strftime("%Y-%m-%d"), ([], set()))
-        # a flight heard twice (both mics, or two windows) is one highlight
+        # a flight heard twice counts as one highlight
         if not score["lead_in"] or callsign in seen:
             continue
         if score["unique"] or (history.flights > UNIQUE_MIN_HISTORY
@@ -132,7 +128,7 @@ def highlights(before):
         picked.sort(key=lambda p: p[:3], reverse=True)
         always = [p[3] for p in picked if p[0]]
         rare = [p[3] for p in picked if not p[0]][:HIGHLIGHTS]
-        # nothing is unusual while the history warms up (UNIQUE_MIN_HISTORY): start after
+        # nothing is unusual until UNIQUE_MIN_HISTORY flights have been heard
         if picked or out:
             out.append({"date": day, "flights": rare + always})
     return out
@@ -166,7 +162,7 @@ def main(out):
                      model(hex_) or "", KINDS.get(category, ""),
                      None if listening is None or first < listening
                      else int(was_heard(times, hex_, first, last))])
-    rows.sort(key=lambda r: r[:8])     # by date, hour, then callsign: no order within an hour
+    rows.sort(key=lambda r: r[:8])     # sorted by date, hour, then callsign
 
     first = date.fromisoformat(rows[0][0])
     days = []
@@ -177,7 +173,7 @@ def main(out):
 
     try:
         best = highlights(date.today())
-    except sqlite3.Error as e:      # no announcer history: the site just leaves them out
+    except sqlite3.Error as e:      # no announcer history, so no highlights
         print(f"No highlights: {e}")
         best = []
     Path(out).write_text(json.dumps({"generated": date.today().isoformat(), "days": days,

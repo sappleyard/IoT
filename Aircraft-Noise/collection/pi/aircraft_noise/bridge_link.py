@@ -1,9 +1,8 @@
-"""Bridge link: stores the levels the bridge ESP32 relays from the mics.
+"""Bridge link: stores the mic levels the bridge ESP32 relays.
 
-Reads the bridge's JSON lines over USB serial (see esp32/bridge/main/main.c), stores one row
-per mic per second, and every 10 minutes logs a health line per mic: packets received and
-lost, restarts, mic faults, signal strength. Waits for the bridge to be plugged in and
-reconnects if it's unplugged. Runs as the bridge-link service.
+Reads JSON lines from the bridge over USB serial and stores one row per mic per second.
+Logs a health line per mic every 10 minutes and reconnects if the bridge is unplugged.
+
 """
 
 import glob
@@ -14,7 +13,7 @@ import sqlite3
 import sys
 import time
 
-import serial   # pyserial (apt: python3-serial)
+import serial   # pyserial
 
 from .config import (BRIDGE_SILENT_S, MICS, PAUSE_FILE, SERIAL_BAUD, SUMMARY_EVERY_S)
 from .db import BAND_COLUMNS, connect
@@ -27,13 +26,13 @@ INSERT = (f"INSERT INTO levels (ts, mic, seq, uptime_ms, flags, laeq, lamax, "
 
 
 def open_bridge():
-    """The bridge's serial port, or None if it isn't plugged in."""
+    """The bridge's serial port, or None if it is not plugged in."""
     ports = sorted(glob.glob("/dev/serial/by-id/*")) or sorted(glob.glob("/dev/ttyUSB*"))
     if not ports:
         return None
     ser = serial.Serial()
     ser.port, ser.baudrate, ser.timeout = ports[0], SERIAL_BAUD, 1
-    ser.dtr = ser.rts = False   # don't reset the board or drop it into its bootloader
+    ser.dtr = ser.rts = False   # do not reset the board
     try:
         ser.open()
     except (serial.SerialException, OSError) as e:
@@ -44,13 +43,12 @@ def open_bridge():
 
 
 def write(db, rows):
-    """Store the buffered rows in one short transaction, so the database's write lock is held
-    for milliseconds and the ADS-B logger can always get its turn. True if it worked."""
+    """Writes the buffered rows in one short transaction. True if it worked."""
     try:
         db.executemany(INSERT, rows)
         db.commit()
         return True
-    except sqlite3.OperationalError as e:   # busy: keep the rows and try again next second
+    except sqlite3.OperationalError as e:   # busy, so keep the rows and try again next second
         db.rollback()
         log.warning("couldn't write %d rows yet: %s", len(rows), e)
         return False
@@ -86,7 +84,7 @@ class MicStats:
 
 def main():
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
-    signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))   # systemd stop: commit and exit
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))   # stopped by systemd, so save and exit
     db = connect()
     names = {mac.upper(): mic["name"] for mac, mic in MICS.items()}
     cal = {mic["name"]: mic["cal_db"] for mic in MICS.values()}
@@ -95,7 +93,7 @@ def main():
     ser, buf = None, b""
     last_heartbeat = time.monotonic()
     next_summary = time.monotonic() + SUMMARY_EVERY_S
-    pending = []      # rows waiting to be written, once a second
+    pending = []      # rows waiting to be written
     last_write = time.monotonic()
 
     try:
@@ -133,7 +131,7 @@ def main():
                 if msg.get("type") == "bridge":
                     last_heartbeat = time.monotonic()
                 elif msg.get("type") == "levels":
-                    mac = msg["mac"].upper()   # the bridge prints MACs in lower case
+                    mac = msg["mac"].upper()   # the bridge prints MAC addresses in lower case
                     mic = names.get(mac, mac)
                     if mic not in cal and mic not in warned_unknown:
                         log.warning("levels from %s, which isn't in MICS in config.py", mic)

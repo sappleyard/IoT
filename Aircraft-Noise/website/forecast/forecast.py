@@ -1,23 +1,16 @@
 #!/usr/bin/env python3
-"""Write outlook.json: passes over the house for each of the next 10 days, how sure, and why.
+"""Writes outlook.json: expected passes for each of the next 10 days, the confidence and why.
 
-Runs on the Pi from publish.sh, after export.py. The model is in model.py; Heathrow's wind
-comes from Open-Meteo (weather.py), asked for Heathrow's coordinates only.
-
-Each run's day is one of three kinds: west (Heathrow lands westerly nearly all day, arrivals
-overhead), east (nearly all easterly) or switch (it turns round during the day). The kinds give
-very different counts, so a median across all runs can land between them on a day that won't
-happen. Instead the outlook names the most likely kind:
+Each simulated day is west (westerly nearly all day), east (easterly nearly all day) or switch.
+The outlook names the most likely kind:
   passes      the median count of the runs of that kind
   confidence  the share of runs of that kind, as a percentage
-  reason      one of REASONS, from the kind, the confidence and how much the weather
-              ensemble's members disagree about the wind
-Also: wind and weather in a few words, and history: for each past date, the forecast for it
-issued the day before (carried over from the previous outlook.json), so the site can score the
-forecast against the passes that happened. Nothing else: no times, positions, distances or altitudes,
-so the file says nothing about where the house is.
+  reason      a short phrase from REASONS
+It also gives wind and weather, and keeps each past day's forecast as history so the site can
+score it. Weather is requested for Heathrow only.
 
     forecast.py OUT.json
+
 """
 
 import argparse
@@ -34,23 +27,23 @@ import weather
 DB = Path.home() / "aircraft-noise-data" / "noise.db"
 DAYS = 10
 RUNS = 4000
-DAYTIME = range(7, 22)          # local hours the wind and weather summary describes
-SETTLED_SHARE = 0.8             # a run's day is west (east) if at least this share of its
-                                # daytime hours (model.LABEL_HOURS) are west (east)
-UNSURE = 60                     # below this confidence (%) the reason says why it's unsure
-SPREAD_KT = 4.0                 # ensemble members disagreeing by more than this (sd of the
-                                # daytime tailwind, knots) means the weather itself is unsure
+DAYTIME = range(7, 22)          # local hours the wind and weather summary covers
+SETTLED_SHARE = 0.8             # a day is west or east if at least this share of its
+                                # daytime hours are
+UNSURE = 60                     # below this confidence (%) the reason says why it is unsure
+SPREAD_KT = 4.0                 # ensemble spread in tailwind (knots) above which
+                                # the weather itself is unsure
 REASONS = {"west": "Westerly wind, arrivals overhead",
            "east": "Easterly wind, arrivals over Windsor",
            "switch": "Wind direction change mid day",
            "edge": "Marginal wind, runway direction uncertain",
            "far": "Far ahead, forecast uncertain"}
-SEED = 1                        # same inputs, same numbers: reruns don't jitter the site
-KEPT = ("date", "passes", "confidence", "kind")     # what history keeps of a forecast day
+SEED = 1                        # fixed seed so reruns give the same numbers
+KEPT = ("date", "passes", "confidence", "kind")     # fields kept in history
 
 
 def history(out):
-    """The previous outlook's history, plus its forecast for the day after it was issued."""
+    """The previous outlook's history plus its forecast for the following day."""
     try:
         old = json.loads(Path(out).read_text())
     except (OSError, ValueError):
@@ -73,7 +66,7 @@ def main():
     now = int(time.time()) // model.HOUR_S * model.HOUR_S     # start of the current hour
     hist = model.history(DB, now)
     label = model.labels(hist)
-    # Wind for each past hour looks a few hours ahead, so fetch a little past now.
+    # Fetch a little past now, as each hour's wind looks a few hours ahead.
     grid = np.arange(hist["ts"][0], now + model.LOOKAHEAD_H * model.HOUR_S, model.HOUR_S)
     hours, tail = weather.analysis(int(grid[0]), int(grid[-1]) + model.HOUR_S)
     tail = model.fill(np.interp(grid, hours, tail, left=np.nan, right=np.nan))
@@ -81,7 +74,7 @@ def main():
     params, cov, gamma, _ = model.fit_chain(label, tail)
     means = model.count_means(hist, gamma)
     spread = model.day_spread(hist, gamma, means)
-    # Where Heathrow is now: the chain's belief at the last full hour, labels and wind so far.
+    # The current state from the labels and wind so far.
     _, _, _, start = model.forward_backward(params, label, tail)
 
     midnight = model.today_start(now)
@@ -98,7 +91,7 @@ def main():
     det_hours, speed, direction, code = weather.deterministic(DAYS + 1)
     det_dates = model.local_date(det_hours)
     daytime = np.isin(model.local_hour(det_hours), DAYTIME)
-    # Today's daytime hours already gone count with the direction the chain thinks they had.
+    # Today's past hours count with the direction the model thinks they had.
     past = (hist["ts"] >= midnight) & np.isin(model.local_hour(hist["ts"]), model.LABEL_HOURS)
     past_west = int((gamma[past, model.WEST] > 0.5).sum())
     future_dates = model.local_date(future)

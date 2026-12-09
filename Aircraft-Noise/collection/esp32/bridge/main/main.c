@@ -1,15 +1,6 @@
-// Bridge: the ESP32 plugged into the Pi. Relays every LevelsPacket from the nodes to the Pi
-// as one JSON line on USB serial, tagged with the sender's MAC and signal strength:
-//
-//   {"type":"levels","mac":"28:05:a5:35:e0:ec","rssi":-71,"seq":812,"uptime_ms":812345,
-//    "flags":0,"laeq":48.2,"lamax":51.0,"bands":[55.1,52.3,49.0,45.2,41.7,38.0,30.4]}
-//
-// Once a minute it also prints a heartbeat, so the Pi can tell it's alive:
-//
-//   {"type":"bridge","mac":"28:05:a5:34:6b:38","uptime_ms":60001,"relayed":118,"rejected":0,"dropped":0}
-//
-// Only the nodes listed in protocol.h are accepted (their packets are encrypted, and anything
-// else is counted as rejected). It restarts itself if the main loop hangs (task watchdog).
+// The bridge, plugged into the Pi. Passes each node packet to the Pi as one JSON line over
+// USB, with the sender's MAC and signal strength. Prints a heartbeat once a minute.
+// Only nodes listed in protocol.h are accepted. Restarts itself if the main loop hangs.
 
 #include <inttypes.h>
 #include <stdio.h>
@@ -44,11 +35,11 @@ static bool is_node(const uint8_t mac[6])
     return false;
 }
 
-// Runs in the Wi-Fi task: check and copy only.
+// Runs in the Wi-Fi task, so it only checks and queues the packet.
 static void on_recv(const uint8_t mac[6], const uint8_t *data, int len, int rssi)
 {
     if (!is_node(mac) || len != sizeof(LevelsPacket) || data[0] != PROTOCOL_VERSION) {
-        s_rejected++;   // a stranger, or a node running different firmware
+        s_rejected++;   // unknown sender or wrong firmware version
         return;
     }
     received_t r = {.rssi = rssi};

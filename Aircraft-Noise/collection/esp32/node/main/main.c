@@ -1,8 +1,5 @@
-// Node: measures its mic and sends one LevelsPacket a second to the bridge, for ever.
-//
-// Mains powered, so it never sleeps. It restarts itself if the main loop hangs (task
-// watchdog) or if the bridge hasn't acknowledged a packet for NO_ACK_RESTART_S. Both nodes
-// run this same firmware: the Pi tells them apart by MAC address.
+// A mic node. Measures the mic and sends one packet a second to the bridge.
+// Restarts itself if the main loop hangs or the bridge stops acknowledging packets.
 
 #include <stdio.h>
 
@@ -18,7 +15,7 @@ static volatile int64_t s_last_ack_us;
 
 static void on_sent(bool delivered)
 {
-    if (delivered) {   // ESP-NOW got an acknowledgement from the bridge
+    if (delivered) {   // the bridge acknowledged the packet
         s_last_ack_us = esp_timer_get_time();
     }
 }
@@ -49,7 +46,7 @@ void app_main(void)
         }
         radio_send(BRIDGE_MAC, &p, sizeof p);
 
-        // Shown on the USB serial port, for checking a node plugged into a computer.
+        // Printed over USB for checking a node on a computer.
         printf("seq %u  LAeq %.1f  LAmax %.1f  bands %.0f %.0f %.0f %.0f %.0f %.0f %.0f%s\n",
                (unsigned)p.seq, (double)m.laeq, (double)m.lamax, (double)m.bands[0],
                (double)m.bands[1], (double)m.bands[2], (double)m.bands[3], (double)m.bands[4],

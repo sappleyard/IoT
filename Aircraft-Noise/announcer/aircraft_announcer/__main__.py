@@ -1,15 +1,13 @@
-"""The announcer service: every second, ask the model whether the mics hear an aircraft; if they
-do, find which aircraft it is and say so on the Sonos.
+"""The announcer service. Every second it asks the model whether the mics hear an aircraft.
+If they do, it finds which aircraft it is and may announce it on the Sonos.
 
-    python -m aircraft_announcer              # run (as the aircraft-announcer service does)
-    python -m aircraft_announcer --dry-run    # everything except speaking: logs what it would say
-    python -m aircraft_announcer --say "Hello"   # speak one sentence now (tests voice + speaker)
+    python -m aircraft_announcer                 # run the service
+    python -m aircraft_announcer --dry-run       # log what it would say without speaking
+    python -m aircraft_announcer --say "Hello"   # speak one sentence now
 
-v1 announces every heard aircraft, v2 only unusual ones (see config.py; switched with the
-ANNOUNCER_VERSION file, no restart). Each heard aircraft gets one row in announcer.db's `heard`
-table, announced or not, with its uniqueness score and what was (or would have been) said: the
-history the score is taken from. While ~/aircraft-noise-data/ANNOUNCER_PAUSED exists nothing is
-spoken. The collection database is only read.
+Version 1 announces every heard aircraft and version 2 only unusual ones.
+Every heard aircraft is logged in announcer.db with its score and what was said.
+
 """
 
 import argparse
@@ -58,7 +56,7 @@ CREATE INDEX IF NOT EXISTS heard_ts ON heard (ts);
 
 
 def version():
-    """1 (every heard aircraft) or 2 (only unusual ones): the ANNOUNCER_VERSION file, else config."""
+    """1 (every heard aircraft) or 2 (only unusual ones), from the version file or config."""
     try:
         return int(C.VERSION_FILE.read_text().strip())
     except (OSError, ValueError):
@@ -67,14 +65,15 @@ def version():
 
 def quiet_hours(t):
     hour = time.localtime(t).tm_hour
-    if C.QUIET_FROM_HOUR > C.QUIET_UNTIL_HOUR:      # e.g. 20:00-09:00, across midnight
+    if C.QUIET_FROM_HOUR > C.QUIET_UNTIL_HOUR:      # quiet hours can run across midnight
         return hour >= C.QUIET_FROM_HOUR or hour < C.QUIET_UNTIL_HOUR
     return C.QUIET_FROM_HOUR <= hour < C.QUIET_UNTIL_HOUR
 
 
 class Announcer(threading.Thread):
-    """Works through heard aircraft one at a time: look up, write the sentence, speak, log.
-    Runs apart from the detection loop, so lookups and speaking never make it miss a second."""
+    """Handles heard aircraft one at a time: look up, build the sentence, speak and log.
+        Runs in its own thread so detection never misses a second.
+    """
 
     def __init__(self, model_name, dry_run):
         super().__init__(daemon=True)
@@ -82,7 +81,7 @@ class Announcer(threading.Thread):
         self.model_name = model_name
         self.dry_run = dry_run
         self.next_free = 0.0      # the detection loop waits for this before queueing another
-        self.working = False      # looking up / scoring / speaking a job
+        self.working = False      # busy with a job
         self.stats = Counter()
         self.clips_dir = C.CACHE_DIR / "clips"
         self.clips_dir.mkdir(parents=True, exist_ok=True)
@@ -100,7 +99,7 @@ class Announcer(threading.Thread):
         log.info("v%d; uniqueness history: %d heard aircraft (v2 announces the top %g%%)",
                  version(), uniqueness.flights, C.UNIQUE_TOP_PERCENT)
         while True:
-            heard, silent = self.jobs.get()    # silent: why not to speak, or None
+            heard, silent = self.jobs.get()    # reason not to speak, or None
             self.working = True
             score = {}
             try:
@@ -114,7 +113,7 @@ class Announcer(threading.Thread):
                     text = f"{score['lead_in']} {text}"
                 if status is None:
                     started = time.time()
-                    if v2:      # v1 has no gap: each clip cuts off the one before
+                    if v2:      # version 1 has no gap, so each clip cuts off the one before
                         self.next_free = started + C.MIN_GAP_S
                     clip = self.clips_dir / f"{time.time_ns()}.wav"
                     self.voice.to_wav(text, clip)
@@ -126,7 +125,7 @@ class Announcer(threading.Thread):
                         self.next_free = max(self.next_free, time.time())
                 log.info("v%d %s (%.1f bits, %.0f%%, %s): %s", 2 if v2 else 1, status,
                          score["uniqueness"], score["percentile"], score["reason"], text)
-            except Exception:   # one bad lookup or clip mustn't stop the announcer
+            except Exception:   # one bad lookup or clip must not stop the announcer
                 log.exception("announcing %s failed", heard)
                 d, text, status = heard, None, "failed"
             self.stats[status] += 1
@@ -160,7 +159,7 @@ def run(dry_run, model):
     announcer = Announcer(model, dry_run)
     announcer.start()
     levels = open_levels()
-    handled = {}              # hex -> when it was last queued (one announcement per pass)
+    handled = {}              # when each aircraft was last queued, so it is announced once per pass
     stats = Counter()
     next_summary = time.time() + C.SUMMARY_EVERY_S
 
@@ -190,8 +189,7 @@ def run(dry_run, model):
                         handled[match["hex"]] = tick
                         announcer.jobs.put(({**match, "ts": t, "mics": ",".join(fired),
                                              "probability": float(max(probs))}, silent))
-                    # else: still speaking the previous one; try again next second while
-                    # this aircraft is still being heard
+                    # still speaking the previous one, so try again next second
 
         if tick >= next_summary:
             log.info("last %d min: %d s judged, %d s heard (%d s with no aircraft to match); "

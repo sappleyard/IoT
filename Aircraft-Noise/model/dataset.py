@@ -1,27 +1,19 @@
-"""Turn the collected database into labelled training windows for the aircraft classifier.
+"""Turns the database into labelled training windows for the aircraft detector.
 
-    python3 model/dataset.py            # copy the latest database from the Pi, then build
-    python3 model/dataset.py --local    # use the copy already in model/data/noise.db
+    python3 model/dataset.py            # copy the latest database, then build
+    python3 model/dataset.py --local    # use the existing copy
 
-Writes model/data/windows.npz (git-ignored). Runs on the Mac (numpy only).
+Writes model/data/windows.npz.
 
-Each example is one mic's last WINDOW_S seconds: 9 channels (LAeq, LAmax, 7 octave bands)
-x WINDOW_S steps, with that mic's background (the median of the BG_MINUTES before the window)
-subtracted, so every value is "dB above the usual level". The model sees only these numbers:
-no ADS-B, no time of day.
+Each example is one mic's last WINDOW_S seconds of 9 channels, minus that mic's background, as
+built by features.py. The model sees only these levels, with no ADS-B and no time of day.
 
-Labels come from ADS-B, never from the window's own sound (a "loud = aircraft" label would teach
-the model that street traffic is aircraft too). Instead of fixed distances, each aircraft gets an
-expected audibility from audibility.py: a model, fitted to this house's measurements,
-of how far its sound stands out from aircraft-free moments given its distance, direction, type
-and the time of day (0.5 = no different from no aircraft, 1 = always louder). For each mic:
-  1 (aircraft)    the window ends while the sound of a track with audibility >= AUDIBLE is
-                  arriving: from POS_BEFORE s before to POS_AFTER s after closest + slant / 343 m/s
-  0 (no aircraft) every aircraft within MAX_KM for NEG_S s either side has audibility
-                  <= INAUDIBLE, none is within MIN_NEG_KM, and the ADS-B logger was running
-                  (outside its coverage "no aircraft" means nothing)
-  everything in between (faintly audible aircraft, logger gaps) is ambiguous and left out.
-Windows with a gap over FILL_GAP_S seconds, a mic fault or no background are left out too.
+Labels come from ADS-B and the audibility model, never from the window's own sound.
+  1 (aircraft)     the window ends while the sound of a track with audibility >= AUDIBLE arrives
+  0 (no aircraft)  every aircraft within MAX_KM for NEG_S either side has audibility <= INAUDIBLE,
+                   none is within MIN_NEG_KM and the ADS-B logger was running
+Everything in between is left out, as are windows with gaps, mic faults or no background.
+
 """
 
 import argparse
@@ -36,7 +28,7 @@ HERE = Path(__file__).resolve().parent
 
 
 def find_sibling(folder, marker):
-    """A sibling project folder (announcer/), wherever it sits above this one."""
+    """The announcer folder, found by searching upwards."""
     for parent in HERE.parents:
         if (parent / folder / marker).exists():
             return parent / folder
@@ -47,26 +39,25 @@ sys.path.insert(0, str(find_sibling("announcer", "aircraft_announcer")))
 from database import DB, fetch  # noqa: E402
 from audibility import (MAX_KM, HELI, load_model, load_positions, make_tracks,  # noqa: E402
                         predict)
-# The window and background code the live announcer uses too, so training matches it exactly.
+# The same window code the live announcer uses, so training matches it exactly.
 from aircraft_announcer.features import (BG_MINUTES, CHANNELS, WINDOW_S,  # noqa: E402,F401
                                          minute_background, to_grid, windows)
 
 OUT = HERE / "data" / "windows.npz"
-SPEED_OF_SOUND = 343.0    # m/s
+SPEED_OF_SOUND = 343.0    # speed of sound in m/s
 
-AUDIBLE = 0.8     # tracks at least this audible make "aircraft" examples
-INAUDIBLE = 0.6    # "no aircraft": every aircraft at most this audible...
-MIN_NEG_KM = 3.0   # ...and none closer than 3 km (the audibility score uses the overall level only,
-                   # so close in it can miss aircraft a person, or the octave bands, would notice)
-POS_BEFORE = 5     # label windows ending from 5 s before the sound's arrival...
-POS_AFTER = 15     # ...to 15 s after it
-POS_STRIDE = 2     # keep every 2nd positive second (neighbours are nearly identical)
-NEG_S = 45         # "no aircraft" must hold for 45 s either side
+AUDIBLE = 0.8     # tracks at least this audible make aircraft examples
+INAUDIBLE = 0.6    # no-aircraft examples need every aircraft at most this audible
+MIN_NEG_KM = 3.0   # and none closer than 3 km
+POS_BEFORE = 5     # label windows ending from 5 s before the sound arrives
+POS_AFTER = 15     # to 15 s after it
+POS_STRIDE = 2     # keep every 2nd aircraft second, as neighbours are nearly identical
+NEG_S = 45         # no aircraft must hold for 45 s either side
 NEG_STRIDE = 10    # keep every 10th quiet second
 
 
 def load(db):
-    """Levels per mic, aircraft positions and tracks (with audibility per mic), logger coverage."""
+    """Levels per mic, aircraft positions and tracks with audibility per mic, and logger coverage."""
     cols = ", ".join(f"{c} + cal_db" for c in CHANNELS)
     mics = {}
     for (mic,) in db.execute("SELECT DISTINCT mic FROM levels ORDER BY mic"):
@@ -89,7 +80,7 @@ def load(db):
 
 
 def quiet(times, near_times, coverage):
-    """True where no near_times fall within NEG_S s either side, while ADS-B was logging."""
+    """True where no near_times fall within NEG_S either side while ADS-B was logging."""
     i = np.searchsorted(near_times, times - NEG_S)
     no_aircraft = (i == len(near_times)) | (near_times[np.minimum(i, len(near_times) - 1)]
                                             > times + NEG_S)
@@ -101,7 +92,7 @@ def quiet(times, near_times, coverage):
 
 
 def local_days_hours(ts):
-    """Local date (YYYY-MM-DD) and hour of each timestamp, clock changes included."""
+    """Local date and hour of each timestamp, including clock changes."""
     hours, idx = np.unique((ts // 3600) * 3600, return_inverse=True)
     lt = [time.localtime(h) for h in hours]
     days = np.array([time.strftime("%Y-%m-%d", t) for t in lt])[idx]
@@ -116,14 +107,14 @@ def build(mics, tracks, coverage, pos):
         passes = np.column_stack([tracks["ts"][heard], tracks["slant"][heard],
                                   tracks["cat"][heard] == HELI, tracks[f"aud_{name}"][heard]])
         arrivals = passes[:, 0] + passes[:, 1] * 1000 / SPEED_OF_SOUND
-        # Times something possibly audible was around: any aircraft above INAUDIBLE or within
-        # MIN_NEG_KM. The rest of the time (while ADS-B was logging) nothing audible was.
+        # Times when something possibly audible was around: any aircraft above INAUDIBLE or within
+        # MIN_NEG_KM.
         near_times = pos["ts"][(pos[f"aud_{name}"] > INAUDIBLE) | (pos["slant"] < MIN_NEG_KM)]
         t0, grid = to_grid(rows)
         bg = minute_background(grid)
         n = len(grid)
 
-        # Window ends: positives around each arrival, negatives at quiet seconds.
+        # Window ends: aircraft examples around each arrival and no-aircraft examples at quiet seconds.
         pos_end = (np.round(arrivals - t0).astype(int)[:, None] + offsets).ravel()
         pos_pass = np.repeat(np.arange(len(passes)), len(offsets))
         seconds = np.arange(WINDOW_S - 1, n, NEG_STRIDE)
@@ -134,7 +125,7 @@ def build(mics, tracks, coverage, pos):
         ok = (ends >= WINDOW_S - 1) & (ends < n)
         ends, labels, pass_id = ends[ok], labels[ok], pass_id[ok]
 
-        # Window [end - WINDOW_S + 1, end], minus the background before it starts.
+        # Each window minus the background before it.
         x = windows(grid, bg, ends)   # (N, 9, W)
         good = ~np.isnan(x).any(axis=(1, 2))
         print(f"Mic {name}: {int(labels[good].sum())} aircraft windows, "
@@ -159,7 +150,7 @@ def build(mics, tracks, coverage, pos):
 
 
 def describe(d):
-    """Per-day counts, and the day/night balance (a classifier mustn't just learn the clock)."""
+    """Per-day counts and the day and night balance."""
     print(f"\n{'day':<12}{'aircraft':>10}{'quiet':>10}")
     for day in np.unique(d["day"]):
         s = d["day"] == day

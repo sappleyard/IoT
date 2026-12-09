@@ -1,17 +1,17 @@
 #!/usr/bin/env bash
-# Rebuild the public site on the Pi and push it to GitHub Pages. Run daily by cron (see README).
+# Rebuilds the public site and pushes it to GitHub Pages. Runs nightly.
 set -euo pipefail
 
 here="$(cd "$(dirname "$0")" && pwd)"
-pages="$here/pages"     # a clone of the site's repo
+pages="$here/pages"     # local copy of the site repository
 export GIT_SSH_COMMAND="ssh -i $HOME/.ssh/aircraft_pages -o IdentitiesOnly=yes"
 
 git -C "$pages" pull --quiet --ff-only
-# The generated data files in pages/data/ are left alone.
+# Copies the pages but keeps the generated data files.
 rsync -a --delete --exclude .git --exclude data/passes.json --exclude data/outlook.json \
   "$here/site/" "$pages/"
 nice -n 19 python3 "$here/export.py" "$pages/data/passes.json"
-# The 10-day outlook needs Open-Meteo: if that fails, keep yesterday's and publish the passes.
+# If the forecast fails, keeps yesterday's and still publishes the passes.
 nice -n 19 python3 "$here/forecast/forecast.py" "$pages/data/outlook.json" || echo "Forecast failed"
 
 git -C "$pages" add -A

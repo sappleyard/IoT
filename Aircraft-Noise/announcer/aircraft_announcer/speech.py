@@ -1,9 +1,10 @@
-"""The spoken sentence, and turning it into a WAV file with Piper (offline, on the Pi).
+"""Builds the spoken sentence and turns it into a WAV file with Piper, offline.
 
     "British Airways 2 7 1, from Frankfurt-am-Main to London Heathrow, at 3,100 feet,
      an Airbus Eh three twenty."
 
-Any part that isn't known is left out; with nothing but a callsign it says that alone.
+Unknown parts are left out.
+
 """
 
 import re
@@ -18,7 +19,7 @@ TENS = "_ _ twenty thirty forty fifty sixty seventy eighty ninety".split()
 
 
 def two_digits(n):
-    """10-99 as words, the way aircraft numbers are said: 20 -> 'twenty', 21 -> 'twenty one'."""
+    """10 to 99 as words, such as 21 to 'twenty one'."""
     if n < 10:
         return f"oh {ONES[n]}"
     if n < 20:
@@ -27,39 +28,40 @@ def two_digits(n):
 
 
 def digit_by_digit(digits):
-    """'109' -> 'one oh nine'."""
+    """'109' to 'one oh nine'."""
     return " ".join("oh" if d == "0" else ONES[int(d)] for d in digits)
 
 
 def spoken_model(model):
-    """Aircraft model as people say it: A320 -> 'Eh three twenty', A300 -> 'Eh three hundred',
-    E190 -> 'E one ninety', 787 -> 'seven eight seven', AW139 -> 'A W one three nine'."""
+    """Aircraft model as people say it, such as A320 to 'Eh three twenty' and 787 to
+        'seven eight seven'.
+    """
     def say(m):
         letters, digits = m.group(1), m.group(2)
         if (letters, digits[0]) in (("A", "2"), ("A", "3"), ("E", "1")):    # Airbus, Embraer
             rest = "hundred" if digits[1:] == "00" else two_digits(int(digits[1:]))
-            letters = "Eh" if letters == "A" else letters    # Piper says "Eh" as "ay"; a lone "A" is "uh"
+            letters = "Eh" if letters == "A" else letters    # Piper says "Eh" as "ay" but a lone "A" as "uh"
             return f"{letters} {ONES[int(digits[0])]} {rest}"
         return " ".join([*letters, digit_by_digit(digits)])     # Boeing, helicopters
-    model = re.sub(r"(\d)([A-Za-z])", r"\1 \2", model)    # "737MAX" -> "737 MAX"
+    model = re.sub(r"(\d)([A-Za-z])", r"\1 \2", model)    # "737MAX" to "737 MAX"
     return re.sub(r"\b([A-Z]{0,3})(\d{3})\b", say, model)
 
 
 def article(words):
-    """'a' or 'an' by how the words sound: an Airbus, a Boeing, a Eurocopter, a Leonardo."""
+    """'a' or 'an' by how the words sound, such as an Airbus or a Boeing."""
     first = words.lower()
     return "a" if first.startswith(("eu", "uni", "one")) or first[0] not in "aeiou" else "an"
 
 
 def spelled(text):
-    """'271' -> '2 7 1', 'HLE27' -> 'H L E 2 7': read character by character."""
+    """Reads a callsign character by character, such as '271' to '2 7 1'."""
     return " ".join(text)
 
 
 def sentence(d):
     """The announcement for a dict from flights.Lookups.details."""
     if d.get("airline") and d.get("flight_number"):
-        # "J C Bamford (Excavators)" -> "J C Bamford"
+        # drop anything in brackets
         airline = re.sub(r"\s*\([^)]*\)", "", d["airline"]).strip()
         who = f"{airline} {spelled(d['flight_number'])}"
     elif d.get("callsign"):
@@ -83,10 +85,10 @@ def sentence(d):
 
 
 class Voice:
-    """A Piper voice, loaded once (about 3 s); each sentence then takes about 1 s."""
+    """A Piper voice, loaded once. Each sentence then takes about 1 s."""
 
     def __init__(self):
-        from piper import PiperVoice   # here, so the rest of the package imports without it
+        from piper import PiperVoice   # imported here so the rest of the package works without it
 
         path = CACHE_DIR / "voices" / f"{VOICE}.onnx"
         if not path.exists():

@@ -1,17 +1,13 @@
-"""Copy finished days to the archive (Cloudflare R2) and keep only recent data on the Pi.
+"""Copies finished days to the Cloudflare R2 archive and keeps only recent data on the Pi.
 
-    python3 -m aircraft_noise.archive                    # nightly by cron: upload, then prune
-    python3 -m aircraft_noise.archive --dry-run          # say what it would do, change nothing
+    python3 -m aircraft_noise.archive                    # upload, then prune
+    python3 -m aircraft_noise.archive --dry-run          # show what it would do
     python3 -m aircraft_noise.archive --restore OUT.db   # rebuild a database from the archive
 
-Each UTC day becomes one gzipped CSV per table, e.g. levels/2026-11-07.csv.gz, written once and
-never changed. Every upload is checked on R2 (size and MD5) and recorded in the `archived` table.
-A day's levels and aircraft positions (99% of the space) are deleted from the Pi once the day is
-KEEP_DAYS old, and only after their files are checked on R2 again in that same run; passes and
-logger_coverage are small and stay. `meta` holds the home location and is never uploaded.
+Each UTC day becomes one gzipped CSV per table. Each upload is checked by size and MD5 and
+recorded in the archived table. Levels and positions older than KEEP_DAYS are deleted from the
+Pi only after their files are checked again. The home location is never uploaded.
 
-The bucket and its keys are in ARCHIVE_CONFIG (see the README). R2 speaks the S3 API, used
-through boto3 (on the Pi: apt install python3-boto3).
 """
 
 import argparse
@@ -38,23 +34,23 @@ from .db import connect, set_meta
 
 log = logging.getLogger("archive")
 
-# table -> (time column that puts a row in a day, deleted from the Pi once archived)
+# table: (time column that places a row in a day, whether it is pruned from the Pi)
 TABLES = {
     "levels": ("ts", True),
     "aircraft_positions": ("ts", True),
     "passes": ("closest_ts", False),
-    "logger_coverage": ("start_ts", False),   # periods are cut at midnight, so each day is whole
+    "logger_coverage": ("start_ts", False),   # periods are cut at midnight so each day is whole
 }
 DAY_S = 86400
 
 
-# --- R2 (S3 API) ------------------------------------------------------------------------------
+# R2 storage
 
 class R2:
-    """The few bucket operations the archive needs: put, head, get and list (boto3, S3 API)."""
+    """The bucket operations the archive needs: put, head, get and list."""
 
     def __init__(self, config_path=ARCHIVE_CONFIG):
-        import boto3   # here, so a dry run (and the collection services) don't need it
+        import boto3   # imported here so a dry run does not need boto3
         try:
             cfg = json.loads(Path(config_path).read_text())
             self.bucket = cfg["bucket"]
@@ -72,7 +68,7 @@ class R2:
                            ContentType="application/gzip", ContentMD5=md5)
 
     def head(self, key):
-        """(size, md5) of the stored file, or None if it isn't there."""
+        """(size, md5) of the stored file, or None if it is missing."""
         from botocore.exceptions import ClientError
         try:
             r = self.s3.head_object(Bucket=self.bucket, Key=key)
@@ -89,7 +85,7 @@ class R2:
             raise SystemExit(f"{key} is missing from the archive")
 
     def keys(self, prefix=""):
-        """Every key in the bucket starting with prefix."""
+        """Every key in the bucket that starts with prefix."""
         pages = self.s3.get_paginator("list_objects_v2").paginate(Bucket=self.bucket, Prefix=prefix)
         for page in pages:
             yield from (obj["Key"] for obj in page.get("Contents", []))
@@ -98,7 +94,7 @@ class R2:
         return self.head(key) == (size, md5)
 
 
-# --- Days -------------------------------------------------------------------------------------
+# Days
 
 def day_start(day):
     return calendar.timegm(day.timetuple())
@@ -109,7 +105,7 @@ def file_key(table, day):
 
 
 def mics(db):
-    """The mic names in levels, found through its (mic, ts) index instead of a full scan."""
+    """The mic names in levels, found using the (mic, ts) index."""
     return [m for (m,) in db.execute(
         "WITH RECURSIVE m(mic) AS (SELECT min(mic) FROM levels UNION ALL "
         "SELECT (SELECT min(mic) FROM levels WHERE mic > m.mic) FROM m WHERE mic IS NOT NULL) "
@@ -117,8 +113,8 @@ def mics(db):
 
 
 def day_rows(db, table, t0, t1):
-    """(column names, rows) of one table for the day [t0, t1)."""
-    if table == "levels":   # per mic, so the (mic, ts) index is used
+    """(column names, rows) of one table for one day."""
+    if table == "levels":   # one query per mic so the index is used
         cur = db.execute("SELECT * FROM levels LIMIT 0")
         rows = (r for mic in mics(db) for r in db.execute(
             "SELECT * FROM levels WHERE mic = ? AND ts >= ? AND ts < ? ORDER BY ts",
@@ -149,7 +145,7 @@ def to_csv_gz(header, rows):
 
 
 def first_day(db):
-    """The UTC date of the oldest level or position still in the database, or None."""
+    """The UTC date of the oldest level or position still stored, or None."""
     starts = [db.execute("SELECT min(ts) FROM levels WHERE mic = ?", (m,)).fetchone()[0]
               for m in mics(db)]
     starts.append(db.execute("SELECT min(ts) FROM aircraft_positions").fetchone()[0])
@@ -158,7 +154,7 @@ def first_day(db):
 
 
 def delete_day(db, table, t0):
-    """Delete one day of a big table an hour at a time, so the services never wait long."""
+    """Deletes one day of a large table an hour at a time so the services never wait long."""
     for h in range(24):
         a, b = t0 + h * 3600, t0 + (h + 1) * 3600
         if table == "levels":
@@ -170,7 +166,7 @@ def delete_day(db, table, t0):
 
 
 def integer(v):
-    """An INTEGER column's value: SQLite lets those hold decimals too, so keep any it had."""
+    """An INTEGER column's value, keeping any decimals SQLite stored in it."""
     try:
         return int(v)
     except ValueError:
@@ -178,10 +174,10 @@ def integer(v):
 
 
 def load_file(db, table, data):
-    """Insert one archived file's rows. Empty fields go back in as NULL.
-
-    Numbers are parsed here, not by SQLite, whose text-to-REAL conversion can be a bit off in
-    the last digit: Python's float() gives back exactly the value that was written."""
+    """Inserts one archived file's rows. Empty fields become NULL.
+    
+    Numbers are parsed in Python so they come back exactly as written.
+    """
     reader = csv.reader(io.StringIO(gzip.decompress(data).decode("utf-8")))
     header = next(reader)
     types = {name: kind for _, name, kind, *_ in db.execute(f"PRAGMA table_info({table})")}
@@ -192,10 +188,10 @@ def load_file(db, table, data):
                          for row in reader))
 
 
-# --- What each machine runs -------------------------------------------------------------------
+# Main tasks
 
 def upload(db, r2, now, dry_run=False):
-    """Upload every finished day not archived yet."""
+    """Uploads every finished day not archived yet."""
     done = {(d, t) for d, t in db.execute("SELECT day, tbl FROM archived")}
     day = first_day(db)
     last = dt.datetime.fromtimestamp(now - ARCHIVE_AFTER_S, dt.timezone.utc).date() \
@@ -222,7 +218,7 @@ def upload(db, r2, now, dry_run=False):
 
 
 def prune(db, r2, now, dry_run=False):
-    """Delete the big tables' rows for days older than KEEP_DAYS whose files check out on R2."""
+    """Deletes large-table rows older than KEEP_DAYS once their files check out on R2."""
     big = [t for t, (_, deleted) in TABLES.items() if deleted]
     cutoff = now - KEEP_DAYS * DAY_S
     rows = db.execute(f"SELECT day, tbl, bytes, md5 FROM archived WHERE pruned_ts IS NULL "
@@ -245,14 +241,14 @@ def prune(db, r2, now, dry_run=False):
 
 
 def merge(db, cache_dir, config_path=ARCHIVE_CONFIG):
-    """Put the days a Pi database copy has deleted back into it, from the archive.
-
-    For the Mac's analysis copy: downloads each file once into cache_dir (files never change),
-    checks its MD5, then replaces that day's rows with the archived ones."""
+    """Puts pruned days back into a copy of the Pi's database from the archive.
+    
+    Each file is downloaded once into cache_dir and checked by MD5.
+    """
     try:
         rows = db.execute("SELECT day, tbl, md5 FROM archived WHERE pruned_ts IS NOT NULL "
                           "ORDER BY day").fetchall()
-    except sqlite3.OperationalError:   # copied from a Pi without the archive yet
+    except sqlite3.OperationalError:   # copied from a Pi before the archive existed
         return
     if not rows:
         return
@@ -273,7 +269,7 @@ def merge(db, cache_dir, config_path=ARCHIVE_CONFIG):
 
 
 def restore(out, config_path=ARCHIVE_CONFIG):
-    """Build a whole database from the archive alone, e.g. if the Pi's SD card dies."""
+    """Builds a whole database from the archive alone."""
     out = Path(out)
     if out.exists():
         raise SystemExit(f"{out} already exists")
@@ -285,7 +281,7 @@ def restore(out, config_path=ARCHIVE_CONFIG):
             n += 1
         db.commit()
         print(f"{table}: {n} days")
-    try:   # the location never leaves the house; fill meta back in from location.json if here
+    try:   # the location is never uploaded, so it is filled in from location.json if present
         lat, lon, alt_m, geoid_m = home_location()
         for k, v in [("receiver_lat", lat), ("receiver_lon", lon), ("receiver_alt_m", alt_m),
                      ("geoid_m", geoid_m)]:

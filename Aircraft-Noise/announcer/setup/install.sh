@@ -1,12 +1,6 @@
 #!/usr/bin/env bash
-# Set up the announcer on the Pi (safe to re-run). Run on the Pi after deploy.sh:
-#
-#   sudo bash ~/aircraft-announcer/setup/install.sh
-#
-# 1. Makes the announcer's own Python environment (.venv) with numpy, onnxruntime and Piper.
-# 2. Downloads the Piper voice into ~/aircraft-noise-data/announcer-cache/voices.
-# 3. Installs and (re)starts the aircraft-announcer service.
-# Needs the collection set up first (it reads its database and ~/aircraft-noise/location.json).
+# Installs the announcer on the Pi. Safe to run again.
+# Makes its Python environment, downloads the Piper voice and starts the service.
 set -euo pipefail
 
 if [[ $EUID -ne 0 ]]; then

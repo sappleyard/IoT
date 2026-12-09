@@ -1,29 +1,21 @@
-"""How audible is an aircraft? Measure it against distance, direction, type and time of day, and
-fit a model that predicts it from ADS-B alone (model/dataset.py uses it to label windows).
+"""How audible each aircraft is, and a model that predicts it from ADS-B alone.
 
-    python3 model/audibility.py            # copy the latest database from the Pi, then fit
-    python3 model/audibility.py --local    # use the copy already in model/data/
+    python3 model/audibility.py            # copy the latest database, then fit
+    python3 model/audibility.py --local    # use the existing copy
 
-Writes model/data/audibility.json (the fitted model), audibility.png and audibility.txt. All git-ignored: the direction terms give away roughly where the house is.
+Writes the fitted model to model/data/audibility.json, which dataset.py uses to label windows.
 
 Method
-  * Every airborne track within MAX_KM (from aircraft_positions, which reaches 60 km, not just the
-    5 km passes table) is reduced to its closest approach: time, slant distance, bearing from the
-    house, emitter category.
-  * Its sound reaches the mic slant / 343 m/s later. The rise there is the peak 5 s LAeq in
-    [-10, +15] s minus the background LA90 (the level exceeded 90% of the time, ISO 1996) of the
-    3 minutes before. A 5 s mean ignores door slams; LA90 ignores the previous aircraft, which a
-    median doesn't when Heathrow arrivals come every 90 s.
-  * A rise alone can't say "heard": at 3 am, street traffic gives 15+ dB rises in about 15% of
-    aircraft-free minutes. So each rise is compared with the null, the same statistic at random
-    aircraft-free times of the same period (day 07-23 or night). The track's score is the share of
-    null rises it beats: 0.5 on average means indistinguishable from no aircraft, 1.0 always louder.
-    Averaged over a group of tracks that's the ROC AUC of "aircraft vs nothing" by level.
-  * A fractional logistic regression predicts the score from ADS-B and the clock alone, so
-    dataset.py can say, for any aircraft at any moment, how audible it is expected to be.
-Only "isolated" tracks (no other aircraft within 1.5x their distance for +-45 s) are used to fit.
-The score uses only the overall level, so it's a lower bound on what a person (or the classifier,
-which also sees the octave bands) can hear.
+  * Each airborne track within MAX_KM is reduced to its closest approach: time, slant distance,
+    bearing and emitter category.
+  * Its rise is the peak 5 s LAeq around the time its sound arrives, minus the LA90 of the
+    3 minutes before. LA90 ignores the previous aircraft, which a median would not.
+  * Each rise is compared with the same statistic at random aircraft-free times of the same
+    period (day or night). The track's score is the share of those it beats, so 0.5 means no
+    different from no aircraft and 1.0 means always louder.
+  * A fractional logistic regression predicts the score from ADS-B and the time of day.
+Only isolated tracks, with no other aircraft nearby at the time, are used for fitting.
+
 """
 
 import argparse
@@ -42,13 +34,13 @@ import matplotlib.pyplot as plt  # noqa: E402
 
 OUT = DB.parent
 MODEL_FILE = OUT / "audibility.json"
-SPEED_OF_SOUND = 343.0   # m/s
+SPEED_OF_SOUND = 343.0   # speed of sound in m/s
 MAX_KM = 20.0        # tracks further than this are treated as inaudible
-GAP_S = 300          # a track splits after 5 min without positions
+GAP_S = 300          # a track splits after 5 minutes without positions
 ISOLATION, ISO_S = 1.5, 45
-NULL_KM = {"day": 8.0, "night": 15.0}   # null: nothing within this for +-NULL_S (day is busier)
+NULL_KM = {"day": 8.0, "night": 15.0}   # null times need no aircraft within this distance for NULL_S either side
 NULL_S = 45
-DAY_HOURS = (7, 23)  # local
+DAY_HOURS = (7, 23)  # local time zone
 CATEGORIES = {"A1": 1, "A2": 2, "A3": 3, "A4": 4, "A5": 5, "A7": 7}
 HEAVY, HELI = 5, 7
 FEATURES = ["log10 slant km", "day", "day x log10 slant", "north / slant", "east / slant",
@@ -56,10 +48,10 @@ FEATURES = ["log10 slant km", "day", "day x log10 slant", "north / slant", "east
 BINS_KM = [0, 1.2, 1.5, 3, 4, 6, 8, 10, 13, 16, 20]
 
 
-# --- ADS-B: positions and tracks (also used by model/dataset.py) ----------------------------
+# ADS-B positions and tracks, also used by dataset.py
 
 def local_hour(ts):
-    """Local hour of each timestamp (clock changes included), computed once per distinct hour."""
+    """Local hour of each timestamp, including clock changes."""
     hours, idx = np.unique((np.asarray(ts) // 3600) * 3600, return_inverse=True)
     return np.array([time.localtime(h).tm_hour for h in hours], dtype=int)[idx]
 
@@ -70,7 +62,7 @@ def is_day(ts):
 
 
 def load_positions(db, max_km=MAX_KM):
-    """Airborne positions within max_km slant, sorted by time: dict of arrays."""
+    """Airborne positions within max_km slant, sorted by time."""
     meta = dict(db.execute("SELECT key, value FROM meta").fetchall())
     lat0, lon0 = float(meta["receiver_lat"]), float(meta["receiver_lon"])
     rx_alt, geoid_ft = float(meta.get("receiver_alt_m", 0)), float(meta.get("geoid_m", 0)) / 0.3048
@@ -92,7 +84,7 @@ def load_positions(db, max_km=MAX_KM):
 
 
 def make_tracks(pos):
-    """Closest approach of every track (one aircraft, no 5-minute gap), with an isolation flag."""
+    """Closest approach of every track, with a flag for whether it was isolated."""
     o = np.lexsort((pos["ts"], pos["hex"]))
     ts, hx = pos["ts"][o], pos["hex"][o]
     new = np.r_[True, (hx[1:] != hx[:-1]) | (np.diff(ts) > GAP_S)]
@@ -103,7 +95,7 @@ def make_tracks(pos):
     tr = {k: v[best] for k, v in pos.items()}
     order = np.argsort(tr["ts"])
     tr = {k: v[order] for k, v in tr.items()}
-    # Isolated: nobody else within ISOLATION x its slant during +-ISO_S around its closest moment.
+    # Isolated means no other aircraft within ISOLATION times its distance around its closest moment.
     i = np.searchsorted(pos["ts"], tr["ts"] - ISO_S)
     j = np.searchsorted(pos["ts"], tr["ts"] + ISO_S)
     tr["isolated"] = np.array([not np.any((pos["hex"][a:b] != h) & (pos["slant"][a:b] < ISOLATION * s))
@@ -120,7 +112,7 @@ def features(slant, north, east, cat, ts):
 
 
 def predict(model, slant, north, east, cat, ts):
-    """Expected audibility score (0.5 = indistinguishable from no aircraft, 1 = always louder)."""
+    """Expected audibility score, from 0.5 (no different from no aircraft) to 1 (always louder)."""
     z = features(slant, north, east, cat, ts) @ np.array(model["coef"]) + model["intercept"]
     return 1 / (1 + np.exp(-z))
 
@@ -131,7 +123,7 @@ def load_model():
     return json.loads(MODEL_FILE.read_text())
 
 
-# --- Sound: rises and the null ----------------------------------------------------------------
+# Sound rises and the null
 
 def mic_levels(db, mic):
     """(ts, LAeq with faults as NaN, 5 s centred energy-mean LAeq)."""
@@ -147,7 +139,7 @@ def mic_levels(db, mic):
 
 
 def rises(levels, t_arr):
-    """Peak 5 s LAeq in [t-10, t+15] minus LA90 of [t-200, t-20]. NaN without enough data."""
+    """Peak 5 s LAeq in [t-10, t+15] minus the LA90 of [t-200, t-20]. NaN without enough data."""
     ts, laeq, smooth = levels
     out = np.full(len(t_arr), np.nan)
     i, j = np.searchsorted(ts, t_arr - 10), np.searchsorted(ts, t_arr + 15)
@@ -160,7 +152,7 @@ def rises(levels, t_arr):
 
 
 def null_rises(db, levels, pos, rng):
-    """Rises at random aircraft-free, logger-covered seconds: {'day': array, 'night': array}."""
+    """Rises at random aircraft-free seconds, split into day and night."""
     coverage = np.array(db.execute("SELECT start_ts, end_ts FROM logger_coverage "
                                    "ORDER BY start_ts").fetchall(), float).reshape(-1, 2)
     t = np.sort(rng.uniform(levels[0][0] + 300, levels[0][-1] - 60, 80000))
@@ -178,7 +170,7 @@ def null_rises(db, levels, pos, rng):
 
 
 def scores(r, ts, null):
-    """Each rise's share of same-period null rises it beats (ties count half)."""
+    """The share of same-period null rises each rise beats. Ties count half."""
     s = np.full(len(r), np.nan)
     for period, sel in [("day", is_day(ts)), ("night", ~is_day(ts))]:
         n = null[period]
@@ -189,7 +181,7 @@ def scores(r, ts, null):
 
 
 def fit(x, s):
-    """Fractional logistic regression: each track counts as score s of a 1 and 1 - s of a 0."""
+    """Fractional logistic regression. Each track counts as s of a 1 and 1 - s of a 0."""
     from sklearn.linear_model import LogisticRegression
     xx = np.vstack([x, x])
     yy = np.r_[np.ones(len(x)), np.zeros(len(x))]
@@ -197,7 +189,7 @@ def fit(x, s):
     return {"coef": lr.coef_[0].tolist(), "intercept": float(lr.intercept_[0])}
 
 
-# --- Main -------------------------------------------------------------------------------------
+# Main
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
@@ -252,7 +244,7 @@ def main():
                        label=f"{period}: measured (dot size = tracks)")
             ax.scatter(r_, p_, s=40, marker="x", color=colour, zorder=3,
                        label=f"{period}: model for the same tracks")
-            # The direction-neutral curve: an airliner with no north/east effect.
+            # The curve for an airliner with no direction effect.
             r = np.geomspace(1, MAX_KM, 100)
             t_rep = np.full(len(r), arrival[np.flatnonzero(sel)[0]])
             ax.plot(r, predict(m, r, 0 * r, 0 * r, np.full(len(r), 3), t_rep), color=colour,
