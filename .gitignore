@@ -9,7 +9,8 @@ r2.json
 data-archive/
 Aircraft-Noise/model/data/
 Aircraft-Noise/docs/
-Aircraft-Noise/analysis/
+Aircraft-Noise/analysis/data/
+Aircraft-Noise/analysis/figures/
 .claude/
 CLAUDE.md
 .git-old-history/

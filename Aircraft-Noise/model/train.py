@@ -3,6 +3,7 @@
     python3 model/train.py              # one split: one fold for test, one for validation
     python3 model/train.py --cv         # each fold is the test fold once
     python3 model/train.py --export     # train, then export the CNN for the announcer
+    python3 model/train.py --cv --data dataset/data/windows.npz   # from the published dataset
 
 Needs torch, numpy and scikit-learn. --export writes announcer/models/NAME.onnx and NAME.json,
 holding the CNN with its scaling built in, the threshold, the feature settings and test scores.
@@ -169,6 +170,35 @@ def split(d, starts, chunk_s, fold, test_fold, val_fold, guard_s, use):
     guarded = (d["t"] - starts[chunk] < guard_s) & (w_before >= 0) & (w_before != w_role)
     keep = use & ~guarded
     return keep & (w_role == 0), keep & (w_role == 1), keep & (w_role == 2), guarded & use
+
+
+def prepare(d):
+    """Adds each window's chunk, kind, fold and guard mask for every test fold. The published
+        dataset has no times, so it carries these already.
+    """
+    if "t" not in d:
+        return d
+    chunk_s = 60 * CHUNK_MIN
+    guard_s = d["x"].shape[2] + 60 * (BG_MINUTES + 1)
+    starts, d["chunk"], kinds = make_chunks(d, chunk_s)
+    d["kind"] = kinds[d["chunk"]]
+    fold = deal_folds(kinds, FOLDS, np.random.default_rng(SEED))
+    d["fold"] = fold[d["chunk"]]
+    use = np.ones(len(d["y"]), bool)
+    d["guarded"] = np.column_stack([
+        split(d, starts, chunk_s, fold, f, (f + 1) % FOLDS, guard_s, use)[3] for f in range(FOLDS)])
+    return d
+
+
+def sets(d, test_fold):
+    """Training, validation and test masks with test_fold for test and the next fold for
+        validation, and the windows the guards dropped.
+    """
+    guarded = d["guarded"][:, test_fold]
+    keep = ~guarded
+    val_fold = (test_fold + 1) % FOLDS
+    return (keep & (d["fold"] != test_fold) & (d["fold"] != val_fold),
+            keep & (d["fold"] == val_fold), keep & (d["fold"] == test_fold), guarded)
 
 
 # Evaluation
@@ -369,35 +399,34 @@ def main():
     parser.add_argument("--export", metavar="NAME", nargs="?",
                         const=time.strftime("cnn-%Y-%m-%d"),
                         help="also export the CNN for the announcer (default name cnn-DATE)")
+    parser.add_argument("--data", type=Path, default=DATA,
+                        help="windows file, such as dataset/data/windows.npz (default %(default)s)")
     args = parser.parse_args()
+    if args.export and "t" not in np.load(args.data).files:
+        raise SystemExit("--export needs model/data/windows.npz, which has the window times")
     if args.export and args.cv:
         raise SystemExit("--export goes with a plain run (one model), not --cv")
 
-    d = dict(np.load(DATA))
-    use = np.ones(len(d["y"]), bool)
-    # The earliest second a window's input reaches back to, including the background minutes.
-    guard_s = d["x"].shape[2] + 60 * (BG_MINUTES + 1)
-    chunk_s = 60 * CHUNK_MIN
-    starts, d["chunk"], kinds = make_chunks(d, chunk_s)
-    d["kind"] = kinds[d["chunk"]]
-    fold = deal_folds(kinds, FOLDS, np.random.default_rng(SEED))
+    d = prepare(dict(np.load(args.data)))
+    kinds = np.zeros(int(d["chunk"].max()) + 1, int)
+    kinds[d["chunk"]] = d["kind"]
     report_lines = []
 
     def say(line=""):
         print(line)
         report_lines.append(line)
 
-    say(f"{len(starts)} chunks of {CHUNK_MIN} min, dealt into {FOLDS} folds; guard {guard_s} s; "
+    guard_s = d["x"].shape[2] + 60 * (BG_MINUTES + 1)
+    say(f"{len(kinds)} chunks of {CHUNK_MIN} min, dealt into {FOLDS} folds; guard {guard_s} s; "
         f"helicopter weight {HELI_WEIGHT:g}")
     say("Chunks of each kind: " + ", ".join(f"{kind_name(k)} {(kinds == k).sum()}" for k in range(6)))
 
     if not args.cv:
-        tr, va, te, guarded = split(d, starts, chunk_s, fold, 0, 1, guard_s, use)
+        tr, va, te, guarded = sets(d, 0)
         describe_sets(d, [("train", tr), ("validation", va), ("test", te)], guarded, say)
         model, scale, c_thr, summary = run(d, tr, va, te, say)
         torch.save({"state_dict": model.state_dict(), "scale": scale, "threshold": float(c_thr),
-                    "channels": list(d["channels"]), "window_s": d["x"].shape[2],
-                    "train_chunks": starts[np.unique(d["chunk"][tr])].tolist()}, MODEL)
+                    "channels": list(d["channels"]), "window_s": d["x"].shape[2]}, MODEL)
         RESULTS.write_text("\n".join(report_lines) + "\n")
         print(f"\nModel -> {MODEL}\nResults -> {RESULTS}")
         if args.export:
@@ -406,8 +435,7 @@ def main():
 
     folds = []
     for test_fold in range(FOLDS):
-        tr, va, te, guarded = split(d, starts, chunk_s, fold, test_fold, (test_fold + 1) % FOLDS,
-                                    guard_s, use)
+        tr, va, te, guarded = sets(d, test_fold)
         say(f"\n=== Test fold {test_fold + 1} of {FOLDS} ===")
         describe_sets(d, [("train", tr), ("validation", va), ("test", te)], guarded, say)
         folds.append(run(d, tr, va, te, say)[3])
