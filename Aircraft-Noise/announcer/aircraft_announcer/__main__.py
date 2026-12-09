@@ -119,6 +119,8 @@ class Announcer(threading.Thread):
                     self.voice.to_wav(text, clip)
                     played = self.speaker.play(clip, C.VOLUME, restore=v2)
                     status = "announced" if played else "speaker failed"
+                    if played:
+                        log.info("speech started %.1f s after detection", played - heard["ts"])
                     for old in sorted(self.clips_dir.glob("*.wav"))[:-10]:
                         old.unlink()
                     if v2:

@@ -57,7 +57,8 @@ class Speaker:
         self.clips = clip_server
 
     def play(self, clip, volume, restore=True):
-        """Plays a clip from the clip server's folder. Returns True if the speaker took it.
+        """Plays a clip from the clip server's folder. Returns the time the speaker took it,
+                or None if it did not.
                 With restore it waits for the clip to finish and puts back what was playing.
                 Without it the clip starts straight away and nothing is put back.
         """
@@ -65,7 +66,7 @@ class Speaker:
             speaker = soco.SoCo(self.ip) if self.ip else soco.discovery.any_soco()
             if speaker is None:
                 log.warning("no Sonos speaker found on the network")
-                return False
+                return None
             speaker = speaker.group.coordinator
             snap = Snapshot(speaker)
             if restore:
@@ -73,10 +74,11 @@ class Speaker:
             speaker.volume = volume
             speaker.play_uri(f"http://{local_ip_for(speaker.ip_address)}:{self.clips.port}/"
                              f"{clip.name}", title="Aircraft announcer")
+            started = time.time()
             if restore:
                 time.sleep(clip_seconds(clip) + 1)
                 snap.restore()
-            return True
+            return started
         except Exception as e:     # network or speaker errors, so skip this announcement
             log.warning("Sonos: %s", e)
-            return False
+            return None
