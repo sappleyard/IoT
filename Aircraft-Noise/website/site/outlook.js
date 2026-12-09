@@ -107,6 +107,14 @@ function drawPast(history, passes) {
       `${correct} of ${scored.length} days at least ${CORRECT}% accurate`],
     ["Average accuracy", `${mean}%`, `how close it was, averaged over ${scored.length} days`],
   ];
+  // Accuracy ÷ confidence, averaged over the days that had a confidence: 1 means the forecast
+  // was as accurate as it claimed, below 1 overconfident, above 1 underconfident.
+  const rated = scored.filter((h) => h.confidence > 0);
+  if (rated.length) {
+    const ratio = rated.reduce((sum, h) => sum + h.accuracy / h.confidence, 0) / rated.length;
+    stats.push(["Accuracy ÷ confidence", ratio.toFixed(2),
+      `1.00 is as sure as it should be, averaged over ${rated.length} days`]);
+  }
   const box = document.getElementById("accuracy");
   box.replaceChildren(...stats.map(([label, value, note]) => {
     const div = document.createElement("div");
